@@ -4,7 +4,7 @@ Bildet die Aufrufe nach, die Eclipse Demo benutzt, einschließlich des Wegs zu
 einer SMB-Freigabe (getDevices → getHost → Freigaben → Ordner). Die Dateien im
 Demo-Ordner spiegelt er aus einem lokalen Verzeichnis.
 
-Aufruf: python mock_zidoo.py <port> <demo-verzeichnis>
+Aufruf: python mock_zidoo.py <port> <demo-verzeichnis> [unterpfad in der Freigabe]
 """
 import json
 import os
@@ -15,10 +15,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 PORT, MEDIA = int(sys.argv[1]), sys.argv[2]
+SUBPATH = sys.argv[3].strip("/") if len(sys.argv) > 3 else "Demos/Preview"
 SMB_DEVICE = "/tmp/ramfs/mnt/"
 SMB_HOST = "/mnt/smb/192.168.1.88"
 SHARE = SMB_HOST + "#Cinema"
-FOLDER = SHARE + "/Demos/Preview"
+FOLDER = SHARE + ("/" + SUBPATH if SUBPATH else "")
 DURATION = 120_000   # jede Datei dauert 2 Minuten
 SPEED = 10           # Zeitraffer: 10 s Film pro echter Sekunde
 
@@ -47,8 +48,8 @@ def local(path):
 
 def listing(path):
     # Der Z3000 PRO liefert absolute Pfade URL-kodiert in den JSON-Feldern.
-    if path in (SHARE, SHARE + "/Demos"):
-        name = "Demos" if path == SHARE else "Preview"
+    if FOLDER.startswith(path + "/") and path.startswith(SHARE):
+        name = FOLDER[len(path) + 1:].split("/")[0]
         return {"status": 200, "isExists": True, "filelist": [
             {"name": name, "path": quote(path + "/" + name, safe=""), "type": 0}]}
     target = local(path)

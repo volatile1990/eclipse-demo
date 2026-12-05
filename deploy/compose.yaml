@@ -14,17 +14,30 @@ services:
       - no-new-privileges:true
     environment:
       EDEMO_REQUIRE_MOUNT: "1"
-      EDEMO_FOLDER_LABEL: '\\unas.home.arpa\Cinema\Demos\Preview'
+      EDEMO_NAME: Eclipse Kino
+      EDEMO_FOLDER_LABEL: '\\unas.home.arpa\Cinema'
+      # Abschnitte der Startseite: Name=Unterordner der Freigabe:film|demo.
+      EDEMO_SECTIONS: Filme=Movies:film;Demos=Demos/Preview:demo
+      # Einträge der alten Demo-Bibliothek (relativ zu Demos/Preview) übernehmen.
+      EDEMO_MIGRATE_PREFIX: Demos/Preview
       ZIDOO_HOST: ${ZIDOO_HOST:-192.168.1.56}
       UNAS_HOSTS: 192.168.1.88,unas.home.arpa,unas
       UNAS_SHARE: Cinema
-      UNAS_SUBPATH: Demos/Preview
+      UNAS_SUBPATH: ""
       STORM_HOST: ${STORM_HOST:-192.168.1.230}
       STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--15}
+      # BEQ-Filter gehen wie bei ezBEQ an den MSO-Import der Storm.
+      STORM_MSO_URL: https://${STORM_HOST:-192.168.1.230}/mso.php
+      # Nur falls die Weboberfläche der Storm ein Passwort verlangt (über .env setzen).
+      STORM_WEB_USER: ${STORM_WEB_USER:-}
+      STORM_WEB_PASSWORD: ${STORM_WEB_PASSWORD:-}
+      # Voreinstellung der Subwoofer-Kanäle im MSO-Import; in den Einstellungen änderbar.
+      STORM_SUB_COUNT: ${STORM_SUB_COUNT:-1}
       HA_URL: https://homeassistant.home.arpa/dashboard-kino/controller
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /srv/eclipse-demo/data:/data
+      # Darunter liegt /srv/eclipse-demo/media/cinema: die ganze Cinema-Freigabe, nur lesend.
       # Der Elternordner wird mit rslave eingebunden: Hängt systemd die
       # UNAS-Freigabe erst nach dem Containerstart ein, sieht der Container
       # sie trotzdem.

@@ -1,8 +1,9 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let demos = [], state = null, filter = '', editing = false;
+let demos = [], state = null, filter = '', editing = false, query = '';
 let version = 0, noticeId = null, editId = null, gridKey = '';
 let browseStack = [];
+let editBeq = undefined;      // im Dialog gewählte BEQ-Zuordnung: undefined = offen, 'none', Objekt
 let cur = folderFromHash();   // aktuell geöffneter Ordner, '' = oberste Ebene
 
 function el(tag, props = {}, ...children) {
@@ -46,12 +47,36 @@ function parseTime(text, name) {
     throw new Error(name + ': bitte als Stunden:Minuten:Sekunden angeben, z. B. 1:12:30.');
   return parts.reduce((sum, p) => sum * 60 + p, 0);
 }
+const dB = v => (v > 0 ? '+' : '') + String(v).replace('.', ',').replace('-', '−') + ' dB';
+const num = v => String(v).replace('.', ',').replace('-', '−');
 
 // ------------------------------------------------------------- Kacheln
 const inFolder = (d, f) => !f || d.folder === f || d.folder.startsWith(f + '/');
+const sections = () => (state && state.sections) || [];
+function sectionKind(folder) {
+  const top = (folder || '').split('/')[0];
+  const s = sections().find(s => s.label === top) || sections().find(s => s.label === '');
+  return s ? s.kind : 'demo';
+}
+const filmContext = () => sectionKind(cur) === 'film' && (cur !== '' || sections().some(s => s.label === '' && s.kind === 'film'));
 const here = () => demos.filter(d => d.folder === cur);
-const categories = () => [...new Set(here().map(d => d.category))];
-const visible = () => here().filter(d => !filter || d.category === filter);
+const beqOn = () => !!(state && state.beq.enabled);
+const FILM_FILTERS = [['Mit BEQ', d => d.beq && d.beq !== 'none'], ['BEQ offen', d => !d.beq],
+                      ['Ohne Messung', d => d.analysis.status !== 'ok']];
+function categories() {
+  if (filmContext()) return beqOn() ? FILM_FILTERS.map(f => f[0]) : [];
+  return [...new Set(here().map(d => d.category))];
+}
+function matchesFilter(d) {
+  if (!filter) return true;
+  const film = FILM_FILTERS.find(f => f[0] === filter);
+  return film && filmContext() ? film[1](d) : d.category === filter;
+}
+function visible() {
+  const q = query.trim().toLowerCase();
+  const pool = q ? demos.filter(d => inFolder(d, cur)) : here();
+  return pool.filter(d => matchesFilter(d) && (!q || d.title.toLowerCase().includes(q)));
+}
 
 // ------------------------------------------------------------- Ordner
 function folderFromHash() {
@@ -62,7 +87,10 @@ function openFolder(f) {
   const target = f ? '#/' + f.split('/').map(encodeURIComponent).join('/') : '#/';
   if (location.hash !== target) location.hash = target; else { cur = f; filter = ''; render(true); }
 }
-window.addEventListener('hashchange', () => { cur = folderFromHash(); filter = ''; render(true); window.scrollTo(0, 0); });
+window.addEventListener('hashchange', () => {
+  cur = folderFromHash(); filter = ''; query = ''; $('search').value = '';
+  render(true); window.scrollTo(0, 0);
+});
 
 function subfolders() {
   const seen = new Map();
@@ -71,11 +99,13 @@ function subfolders() {
     const rest = cur ? d.folder.slice(cur.length + 1) : d.folder;
     const name = rest.split('/')[0];
     const path = cur ? cur + '/' + name : name;
-    const entry = seen.get(path) || { name, path, count: 0 };
+    const entry = seen.get(path) || { name, path, count: 0, kind: sectionKind(path) };
     entry.count++;
     seen.set(path, entry);
   }
-  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true }));
+  const order = sections().map(s => s.label);
+  return [...seen.values()].sort((a, b) => cur ? a.name.localeCompare(b.name, 'de', { numeric: true })
+    : (order.indexOf(a.name) - order.indexOf(b.name)) || a.name.localeCompare(b.name, 'de'));
 }
 
 function renderCrumbs() {
@@ -83,7 +113,7 @@ function renderCrumbs() {
   if (!cur) { nav.hidden = true; nav.replaceChildren(); return; }
   const parts = cur.split('/');
   const items = [el('button', { class: 'back', onclick: () => openFolder(parts.slice(0, -1).join('/')) }, 'Zurück'),
-                 el('button', { class: 'crumb-link', onclick: () => openFolder('') }, 'Demos')];
+                 el('button', { class: 'crumb-link', onclick: () => openFolder('') }, 'Start')];
   parts.forEach((name, i) => {
     items.push(el('span', { class: 'sep', 'aria-hidden': 'true' }, '›'));
     const path = parts.slice(0, i + 1).join('/');
@@ -96,6 +126,7 @@ function renderCrumbs() {
 }
 
 const FOLDER_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2h8.4A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z" fill="currentColor"/></svg>';
+const FILM_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm1 2v2h2V7zm0 4v2h2v-2zm0 4v2h2v-2zm12-8v2h2V7zm0 4v2h2v-2zm0 4v2h2v-2zM9 7v10h6V7z" fill="currentColor"/></svg>';
 const online = () => !!(state && state.zidoo.online);
 
 function renderFilters() {
@@ -103,9 +134,12 @@ function renderFilters() {
   if (filter && !cats.includes(filter)) filter = '';
   const chip = (label, value) => el('button', {
     'aria-pressed': String(filter === value), onclick: () => { filter = value; render(true); } }, label);
-  $('filters').replaceChildren(...(cats.length > 1 ? [chip('Alle', ''), ...cats.map(c => chip(c, c))] : []));
-  $('filters').hidden = cats.length < 2;
-  $('categories').replaceChildren(...cats.map(c => el('option', { value: c })));
+  const show = filmContext() ? cats.length > 0 : cats.length > 1;
+  $('filters').replaceChildren(...(show ? [chip('Alle', ''), ...cats.map(c => chip(c, c))] : []));
+  $('filters').hidden = !show;
+  $('categories').replaceChildren(...[...new Set(demos.map(d => d.category))].map(c => el('option', { value: c })));
+  const many = demos.filter(d => inFolder(d, cur)).length > 12;
+  $('searchbar').hidden = !many && !query;
 }
 
 function span(d) {
@@ -113,52 +147,77 @@ function span(d) {
   return d.start ? 'ab ' + fmt(d.start) : '';
 }
 
+function volumeText(d) {
+  if (d.volume != null) return dB(d.volume);
+  if (d.section === 'film' && d.volumeSuggested != null && state && state.settings.autoVolume)
+    return '≈ ' + dB(d.volumeSuggested);
+  return '';
+}
+
+function filmMeta(d) {
+  const a = d.analysis || {};
+  const bits = [];
+  if (beqOn()) {
+    if (d.beq && d.beq !== 'none') bits.push(el('span', { class: 'badge' + (d.beq.missing ? ' warn' : '') }, 'BEQ'));
+    else if (!d.beq) bits.push(el('span', { class: 'quietbadge' }, 'BEQ offen'));
+  }
+  if (d.preset) bits.push(el('span', {}, d.preset));
+  const v = volumeText(d);
+  if (v) bits.push(el('span', {}, v));
+  else if (a.status === 'pending' && state && state.analysis.enabled) bits.push(el('span', {}, 'wird gemessen'));
+  return bits;
+}
+
 function renderGrid() {
   const activeId = state && state.active ? state.active.id : '';
   const activeDemo = demos.find(d => d.id === activeId);
-  const folderTiles = filter ? [] : subfolders().map(f => {
+  const folderTiles = (filter || query) ? [] : subfolders().map(f => {
     const icon = el('span', { class: 'ficon' });
-    icon.innerHTML = FOLDER_ICON;
+    icon.innerHTML = f.kind === 'film' && !cur ? FILM_ICON : FOLDER_ICON;
     const playing = activeDemo && inFolder(activeDemo, f.path);
+    const unit = f.kind === 'film' ? (f.count === 1 ? 'Film' : 'Filme') : (f.count === 1 ? 'Datei' : 'Dateien');
     return el('div', { class: 'tile folder' + (playing ? ' active' : '') },
       el('button', { class: 'play', 'aria-label': 'Ordner ' + f.name + ' öffnen', onclick: () => openFolder(f.path) },
         icon,
         el('span', { class: 'title' }, f.name),
         el('span', { class: 'meta' },
-          el('span', {}, f.count === 1 ? '1 Demo' : f.count + ' Demos'),
+          el('span', {}, f.count + ' ' + unit),
           playing && el('span', { class: 'now' }, 'Läuft'))));
   });
   const tiles = visible().map(d => {
     const isActive = d.id === activeId;
-    const tile = el('div', { class: 'tile' + (isActive ? ' active' : '') },
+    const film = d.section === 'film';
+    const sub = film ? (d.subtitle || (d.analysis && d.analysis.track) || '') : d.subtitle;
+    const tile = el('div', { class: 'tile' + (isActive ? ' active' : '') + (film ? ' film' : '') },
       el('button', { class: 'play', onclick: act(() => editing ? openDemo(d) : api('/api/play', { id: d.id })) },
         el('span', { class: 'title' }, d.title),
-        d.subtitle && el('span', { class: 'subtitle' }, d.subtitle),
+        sub && el('span', { class: 'subtitle' }, sub),
         el('span', { class: 'meta' },
-          el('span', {}, d.category),
-          span(d) && el('span', {}, span(d)),
+          ...(film ? filmMeta(d) : [el('span', {}, d.category), span(d) && el('span', {}, span(d)),
+                                    d.volume != null && el('span', {}, dB(d.volume))]),
           isActive && el('span', { class: 'now' }, 'Läuft'))));
     if (editing) tile.append(el('div', { class: 'tools' },
-      el('button', { 'aria-label': d.title + ' früher abspielen', onclick: act(() => move(d, -1)) }, 'Früher'),
-      el('button', { 'aria-label': d.title + ' später abspielen', onclick: act(() => move(d, 1)) }, 'Später'),
+      !film && el('button', { 'aria-label': d.title + ' früher abspielen', onclick: act(() => move(d, -1)) }, 'Früher'),
+      !film && el('button', { 'aria-label': d.title + ' später abspielen', onclick: act(() => move(d, 1)) }, 'Später'),
       el('button', { 'aria-label': d.title + ' bearbeiten', onclick: () => openDemo(d) }, 'Bearbeiten')));
     return tile;
   });
   tiles.unshift(...folderTiles);
-  if (!demos.length && state) {
+  if (!tiles.length && (query || filter)) {
+    tiles.push(el('div', { class: 'empty' }, el('p', {}, query ? 'Kein Titel passt zu „' + query + '“.' : 'Hier passt nichts zu dieser Auswahl.')));
+  } else if (!demos.length && state) {
     const ok = state.media.ok;
     tiles.push(el('div', { class: 'empty' },
-      el('h2', {}, ok ? 'Noch keine Demos' : 'Demo-Ordner nicht erreichbar'),
-      el('p', {}, ok ? 'Lege Videos oder Musik in diesen Ordner. Sie erscheinen hier nach wenigen Sekunden:'
+      el('h2', {}, ok ? 'Noch keine Dateien' : 'Medienordner nicht erreichbar'),
+      el('p', {}, ok ? 'Lege Filme, Videos oder Musik in diese Freigabe. Sie erscheinen hier nach wenigen Sekunden:'
                      : 'Der Heimserver kann diesen Ordner gerade nicht lesen:'),
-      el('p', { class: 'mono' }, state.media.label),
-      ok && el('p', {}, 'Unterordner werden zu Kategorien, z. B. „Musik“ oder „Atmos“.')));
+      el('p', { class: 'mono' }, state.media.label)));
   }
   $('grid').replaceChildren(...tiles);
 }
 
 function render(force) {
-  const key = JSON.stringify([version, cur, filter, editing, state && state.active && state.active.id, !!state]);
+  const key = JSON.stringify([version, cur, filter, query, editing, state && state.active && state.active.id, !!state]);
   if (force || key !== gridKey) { gridKey = key; renderCrumbs(); renderFilters(); renderGrid(); }
   renderStatus();
   renderBar();
@@ -168,6 +227,10 @@ function render(force) {
 function renderStatus() {
   const z = state ? state.zidoo : null;
   let text = '', bannerText = '', link = null, action = null;
+  if (state) {
+    $('appName').textContent = state.name;
+    document.title = state.name;
+  }
   if (!state) {
     bannerText = 'Keine Verbindung zum Heimserver.';
   } else if (!z.configured) {
@@ -176,8 +239,8 @@ function renderStatus() {
     bannerText = 'Der Zidoo ist aus. Schalte das Kino in Home Assistant ein.';
     link = ['Kino-Controller öffnen', state.haUrl];
   } else if (!z.folder) {
-    bannerText = z.searching ? 'Suche den Demo-Ordner auf dem Zidoo …'
-      : 'Eclipse Demo hat den Demo-Ordner auf dem Zidoo noch nicht gefunden.';
+    bannerText = z.searching ? 'Suche den Medienordner auf dem Zidoo …'
+      : state.name + ' hat den Medienordner auf dem Zidoo noch nicht gefunden.';
     if (!z.searching) action = ['Ordner wählen', act(openBrowse)];
   } else {
     text = (z.model || 'Zidoo') + ' bereit';
@@ -189,7 +252,9 @@ function renderStatus() {
   if (link) { $('bannerLink').textContent = link[0]; $('bannerLink').href = link[1]; }
   $('bannerAction').hidden = !action;
   if (action) { $('bannerAction').textContent = action[0]; $('bannerAction').onclick = action[1]; }
-  const queue = demos.filter(d => inFolder(d, cur) && (!filter || d.category === filter));
+  const demoHere = cur !== '' && sectionKind(cur) === 'demo' || (!cur && sections().length === 1 && sections()[0].kind === 'demo');
+  const queue = demos.filter(d => d.section === 'demo' && inFolder(d, cur) && (!filter || d.category === filter));
+  $('playAll').hidden = !demoHere;
   $('playAll').disabled = !queue.length || !online() || !z.folder;
   $('playAll').textContent = filter ? filter + ' abspielen' : cur ? 'Ordner abspielen' : 'Alle abspielen';
 }
@@ -211,14 +276,15 @@ function renderBar() {
   const p = online() ? state.playing : null;
   const a = state ? state.active : null;
   const seek = state?.seek;
-  $('bar').hidden = !p && !a;
-  if (!p && !a) return;
+  const prep = state ? state.preparing : '';
+  $('bar').hidden = !p && !a && !prep;
+  if (!p && !a && !prep) return;
   const demo = a && demos.find(d => d.id === a.id);
-  let title = demo ? demo.title : (p ? p.title || 'Wiedergabe am Zidoo' : '');
+  let title = demo ? demo.title : (p ? p.title || 'Wiedergabe am Zidoo' : 'Startet …');
   if (a && a.count > 1) title = (a.index + 1) + ' von ' + a.count + ' · ' + title;
   $('barTitle').textContent = title;
-  let time = 'Startet …', seconds = 0, length = 0;
-  if (p && (!a || a.phase === 'running')) {
+  let time = prep || 'Startet …', seconds = 0, length = 0;
+  if (p && !prep && (!a || a.phase === 'running')) {
     const from = seek ? seek.startMs : (a?.start || 0) * 1000;
     const to = seek ? seek.endMs : Math.min(p.duration, a?.end ? a.end * 1000 : p.duration);
     length = Math.max(0, (to - from) / 1000);
@@ -300,17 +366,98 @@ $('barForward').onclick = () => jump(10000);
 // ----------------------------------------------------------- Bearbeiten
 async function move(d, dir) { await api('/api/demos/move', { id: d.id, dir }); await poll(); }
 
+function analysisText(d) {
+  const a = d.analysis || {};
+  if (a.status === 'pending') return state && state.analysis.enabled
+    ? 'Noch nicht gemessen. Gemessen wird, wenn der Zidoo nichts abspielt.' : 'Die Pegelmessung ist ausgeschaltet.';
+  if (a.status !== 'ok') return 'Messung nicht möglich: ' + (a.error || 'unbekannter Fehler');
+  const parts = ['Tonspur: ' + (a.track || 'unbekannt')];
+  let level = (a.method === 'center' ? 'Dialogpegel (Center) ' : 'Pegel der ganzen Spur ') + num(a.lufs) + ' LUFS';
+  if (a.dialnorm != null) level += ', Dialnorm ' + num(a.dialnorm);
+  parts.push(level);
+  if (a.lra != null) parts.push('Dynamikumfang ' + num(a.lra) + ' LU');
+  if (a.tracks && a.tracks.length > 1) parts.push(a.tracks.length + ' Tonspuren; gemessen wird die Standardspur');
+  return parts.join(' · ');
+}
+
+function presetOptions(select, selected, emptyLabel) {
+  const names = ((state && state.storm.presets) || []).map(p => p.name);
+  if (selected && !names.includes(selected)) names.unshift(selected);
+  select.replaceChildren(el('option', { value: '' }, emptyLabel),
+    ...names.map(n => el('option', { value: n }, n)));
+  select.value = selected || '';
+}
+
+function describeBeq(b) {
+  const bits = [b.title + (b.year ? ' (' + b.year + ')' : '')];
+  if (b.audioTypes && b.audioTypes.length) bits.push(b.audioTypes.join(', '));
+  if (b.author) bits.push(b.author);
+  if (b.edition) bits.push(b.edition);
+  if (b.mv) bits.push('MV ' + (b.mv > 0 ? '+' : '') + num(b.mv) + ' dB');
+  return bits.join(' · ');
+}
+
+function renderBeqChoice() {
+  let text;
+  if (editBeq === 'none') text = 'Kein BEQ für diesen Titel.';
+  else if (editBeq && editBeq.missing) text = 'Zugeordnet war „' + (editBeq.title || editBeq.digest) + '“, der Eintrag steht aber nicht mehr im Katalog.';
+  else if (editBeq) text = 'Zugeordnet: ' + describeBeq(editBeq);
+  else text = 'Noch nicht entschieden. Ohne Zuordnung lädt die Startzentrale keine BEQ-Filter.';
+  $('beqCurrent').textContent = text;
+  $('beqCurrent').className = editBeq && editBeq !== 'none' && editBeq.warning ? 'warning' : '';
+  if (editBeq && editBeq !== 'none' && editBeq.warning) $('beqCurrent').textContent += ' Hinweis des Autors: ' + editBeq.warning;
+}
+
+async function beqSearch() {
+  const q = $('beqQuery').value.trim();
+  if (!q) { $('beqResults').replaceChildren(); return; }
+  $('beqHint').textContent = 'Suche …';
+  const data = await api('/api/beq/search?' + new URLSearchParams({ q, id: editId }));
+  const hint = data.audioHint ? 'Die Standardspur dieser Datei entspricht im Katalog „' + data.audioHint + '“. ' : '';
+  $('beqHint').textContent = data.results.length
+    ? hint + 'BEQ-Filter gelten für die Tonspur, für die sie gemacht wurden; meist ist das die englische.'
+    : 'Nichts gefunden. Katalog: ' + data.catalogue + '. Den englischen Originaltitel versuchen.';
+  $('beqResults').replaceChildren(...data.results.map(r => el('li', {},
+    el('button', { type: 'button', class: r.audioMatch ? 'match' : '', onclick: () => { editBeq = r; renderBeqChoice(); } },
+      el('span', { class: 'rt' }, describeBeq(r)),
+      r.warning && el('span', { class: 'warning' }, 'Hinweis: ' + r.warning),
+      el('span', { class: 'rs' }, r.filters + ' Filter' + (r.audioMatch ? ' · passt zur Tonspur' : ''))))));
+}
+
 function openDemo(d) {
   editId = d.id;
+  const film = d.section === 'film';
+  const storm = state && state.storm.configured;
+  $('demoHeading').textContent = film ? 'Film bearbeiten' : 'Demo bearbeiten';
   $('fFile').textContent = d.id;
   $('fTitle').value = d.title;
   $('fSubtitle').value = d.subtitle;
   $('fCategory').value = d.category;
   $('fStart').value = d.start ? fmt(d.start) : '';
   $('fEnd').value = d.end ? fmt(d.end) : '';
-  $('fVolume').value = d.volume != null ? d.volume : '';
-  $('volumeRow').hidden = !(state && state.storm.configured);
-  $('demoDialog').showModal();
+  $('demoMetaRow').hidden = film;
+  $('demoTimeRow').hidden = $('demoTimeHint').hidden = film;
+  $('soundSection').hidden = !(film || (d.analysis && d.analysis.status === 'ok'));
+  $('fAnalysis').textContent = analysisText(d);
+  $('fVolume').value = d.volume != null ? num(d.volume).replace('−', '-') : '';
+  $('volumeRow').hidden = !storm;
+  const auto = film && state.settings.autoVolume;
+  $('volumeEmpty').textContent = auto && d.volumeSuggested != null ? 'Vorschlag verwenden' : 'nicht ändern';
+  $('fSuggestion').hidden = $('useSuggestion').hidden = !(film && d.volumeSuggested != null);
+  if (film && d.volumeSuggested != null)
+    $('fSuggestion').textContent = 'Vorschlag aus der Pegelmessung: ' + dB(d.volumeSuggested) + '.';
+  $('useSuggestion').onclick = () => { $('fVolume').value = String(d.volumeSuggested); };
+  $('presetRow').hidden = !storm;
+  presetOptions($('fPreset'), d.preset, 'Nicht ändern');
+  $('beqSection').hidden = !(film && beqOn());
+  editBeq = d.beq || undefined;
+  renderBeqChoice();
+  $('beqQuery').value = d.title;
+  $('beqResults').replaceChildren();
+  $('beqHint').textContent = '';
+  $('demoNext').hidden = !(film && beqOn());
+  if (!$('demoDialog').open) $('demoDialog').showModal();
+  if (film && beqOn() && !d.beq) act(beqSearch)();
 }
 
 function positionOfThisFile() {
@@ -320,35 +467,108 @@ function positionOfThisFile() {
     throw new Error('Am Zidoo läuft gerade nicht diese Datei. Tippe auf „Anspielen“ und spule zur gewünschten Stelle.');
   return fmt(p.position / 1000);
 }
+
+async function saveDemo() {
+  const volume = $('fVolume').value.trim().replace(',', '.').replace('−', '-');
+  if (volume && !Number.isFinite(Number(volume))) throw new Error('Lautstärke: bitte eine Zahl in dB angeben, z. B. -25.');
+  const beq = editBeq === 'none' ? 'none' : editBeq ? editBeq.digest : null;
+  await api('/api/demos', {
+    id: editId, title: $('fTitle').value, subtitle: $('fSubtitle').value, category: $('fCategory').value,
+    start: parseTime($('fStart').value, 'Start') || 0, end: parseTime($('fEnd').value, 'Ende'),
+    volume: volume === '' ? null : Number(volume), preset: $('fPreset').value || null, beq });
+}
+
 $('startNow').onclick = act(() => { $('fStart').value = positionOfThisFile(); });
 $('endNow').onclick = act(() => { $('fEnd').value = positionOfThisFile(); });
 $('demoTry').onclick = act(() => api('/api/play', { id: editId }));
 $('demoCancel').onclick = () => $('demoDialog').close();
+$('beqNone').onclick = () => { editBeq = 'none'; renderBeqChoice(); };
+$('beqClear').onclick = () => { editBeq = undefined; renderBeqChoice(); };
+$('beqSearch').onclick = act(beqSearch);
+$('beqQuery').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); act(beqSearch)(); } });
+$('analyseAgain').onclick = act(async () => {
+  await api('/api/analyse', { id: editId });
+  toast('Wird neu gemessen, sobald der Zidoo nichts abspielt.');
+  await poll();
+});
 $('demoForm').onsubmit = act(async e => {
   e.preventDefault();
-  const volume = $('fVolume').value.trim().replace(',', '.');
-  if (volume && !Number.isFinite(Number(volume))) throw new Error('Lautstärke: bitte eine Zahl in dB angeben, z. B. -25.');
-  await api('/api/demos', {
-    id: editId, title: $('fTitle').value, subtitle: $('fSubtitle').value, category: $('fCategory').value,
-    start: parseTime($('fStart').value, 'Start') || 0, end: parseTime($('fEnd').value, 'Ende'),
-    volume: volume === '' ? null : Number(volume) });
+  await saveDemo();
   $('demoDialog').close();
   await poll();
+});
+$('demoNext').onclick = act(async () => {
+  await saveDemo();
+  await poll();
+  const current = demos.find(d => d.id === editId);
+  const list = demos.filter(d => d.section === 'film' && current && d.folder === current.folder);
+  const start = list.findIndex(d => d.id === editId);
+  const next = [...list.slice(start + 1), ...list.slice(0, Math.max(0, start))].find(d => !d.beq);
+  if (next) openDemo(next); else { $('demoDialog').close(); toast('Alle Filme in diesem Ordner sind zugeordnet.'); }
 });
 
 // --------------------------------------------------------- Einstellungen
 function fillSettings() {
   if (!state) return;
-  const z = state.zidoo;
+  const z = state.zidoo, s = state.settings, st = state.storm, an = state.analysis;
   $('sMedia').textContent = state.media.label;
   $('sZidoo').textContent = !z.configured ? 'Keine Adresse eingerichtet.'
     : z.online ? (z.model || 'Zidoo') + ' ist erreichbar.' : 'Der Zidoo ist gerade aus.';
   $('sFolder').textContent = z.folder || (z.searching ? 'wird gesucht …' : 'noch nicht gefunden');
   $('folderSearch').disabled = $('folderBrowse').disabled = !z.online || z.searching;
-  $('sStorm').textContent = state.storm.configured
-    ? 'Demos können eine Lautstärke setzen, höchstens ' + state.storm.maxVolume + ' dB.'
-    : 'Nicht eingerichtet. Demos ändern die Lautstärke nicht.';
+
+  $('sStormSection').hidden = $('sVolumeSection').hidden = !st.configured;
+  if (st.configured) {
+    const current = st.presets.find(p => p.id === st.current);
+    let text = st.error ? st.error
+      : st.presets.length ? st.presets.length + ' Presets gelesen' + (current ? ', aktiv: „' + current.name + '“' : '') + '.'
+      : 'Presets noch nicht gelesen (die Storm muss eingeschaltet sein).';
+    text += ' Höchstens ' + dB(st.maxVolume) + '.';
+    if (st.last) text += ' Zuletzt eingestellt für „' + st.last.title + '“' + (st.last.beq ? ' mit BEQ' : '')
+      + (st.last.volume != null ? ', ' + dB(st.last.volume) : '') + '.';
+    $('sStorm').textContent = text;
+  }
+  $('sRemote').checked = s.applyOnRemote;
+  $('sAutoVolume').checked = s.autoVolume;
+  $('sDialnorm').checked = s.dialnorm;
+  if (document.activeElement !== $('sBaseVolume')) $('sBaseVolume').value = num(s.baseVolume).replace('−', '-');
+  $('sAnalysis').textContent = !an.enabled ? 'Die Pegelmessung ist ausgeschaltet.'
+    : an.measured + ' von ' + an.total + ' Dateien gemessen' + (an.failed ? ', ' + an.failed + ' nicht messbar' : '')
+      + (an.current ? '. Gerade: ' + an.current.split('/').pop() : '') + '. Gemessen wird nur, wenn der Zidoo nichts abspielt.';
+  $('sCalibration').textContent = an.calibration
+    ? 'Bezug aus ' + an.calibration + (an.calibration === 1 ? ' Film' : ' Filmen') + ' mit eigener Lautstärke; die Grundlautstärke wird dann nicht gebraucht.'
+    : 'Sobald Filme eine eigene Lautstärke haben, richten sich die Vorschläge nach ihnen.';
+
+  $('sBeqSection').hidden = !beqOn();
+  if (beqOn()) {
+    $('sBeq').textContent = 'Katalog: ' + state.beq.status + (state.beq.loadedAt
+      ? ', Stand ' + new Date(state.beq.loadedAt * 1000).toLocaleDateString('de-DE') : '') + '.';
+    if (document.activeElement !== $('sBeqPreset')) presetOptions($('sBeqPreset'), s.beqPreset, 'Kein BEQ-Preset');
+    if (document.activeElement !== $('sBasePreset')) presetOptions($('sBasePreset'), s.basePreset, 'Das zuletzt benutzte');
+    if (document.activeElement !== $('sBeqProfile')) $('sBeqProfile').value = s.beqProfile;
+    if (document.activeElement !== $('sSubCount')) $('sSubCount').value = s.subCount;
+  }
 }
+const saveSetting = (key, read) => act(async () => {
+  try { await api('/api/settings', { [key]: read() }); }
+  finally { await poll(); fillSettings(); }
+});
+$('sRemote').onchange = saveSetting('applyOnRemote', () => $('sRemote').checked);
+$('sAutoVolume').onchange = saveSetting('autoVolume', () => $('sAutoVolume').checked);
+$('sDialnorm').onchange = saveSetting('dialnorm', () => $('sDialnorm').checked);
+$('sBaseVolume').onchange = saveSetting('baseVolume', () => Number($('sBaseVolume').value.replace(',', '.').replace('−', '-')));
+$('sBeqPreset').onchange = saveSetting('beqPreset', () => $('sBeqPreset').value);
+$('sBasePreset').onchange = saveSetting('basePreset', () => $('sBasePreset').value);
+$('sBeqProfile').onchange = saveSetting('beqProfile', () => $('sBeqProfile').value);
+$('sSubCount').onchange = saveSetting('subCount', () => Number($('sSubCount').value));
+$('stormRefresh').onclick = act(async () => {
+  $('stormRefresh').disabled = true;
+  try { await api('/api/storm/refresh', {}); } finally { $('stormRefresh').disabled = false; await poll(); fillSettings(); }
+});
+$('beqRefresh').onclick = act(async () => {
+  await api('/api/beq/refresh', {});
+  toast('Der Katalog wird im Hintergrund aktualisiert.');
+});
 $('settingsOpen').onclick = () => { fillSettings(); $('settingsDialog').showModal(); };
 $('settingsClose').onclick = () => $('settingsDialog').close();
 $('folderSearch').onclick = act(async () => {
@@ -356,7 +576,7 @@ $('folderSearch').onclick = act(async () => {
   $('sFolder').textContent = 'wird gesucht …';
   try {
     const { folder } = await api('/api/folder', {});
-    if (folder) toast('Demo-Ordner gefunden.');
+    if (folder) toast('Medienordner gefunden.');
   } finally { await poll(); fillSettings(); }
 });
 
@@ -382,7 +602,7 @@ $('browseCancel').onclick = () => $('browseDialog').close();
 $('browsePick').onclick = act(async () => {
   await api('/api/folder', { path: browseStack[browseStack.length - 1].path });
   $('browseDialog').close();
-  toast('Demo-Ordner übernommen.');
+  toast('Medienordner übernommen.');
   await poll(); fillSettings();
 });
 
@@ -393,6 +613,7 @@ $('editToggle').onclick = () => {
   $('editToggle').textContent = editing ? 'Fertig' : 'Bearbeiten';
   render(true);
 };
+$('search').addEventListener('input', () => { query = $('search').value; render(true); });
 $('playAll').onclick = act(() => api('/api/playall', { folder: cur, category: filter || null }));
 $('barPause').onclick = act(() => api('/api/pause', {}));
 $('barNext').onclick = act(() => api('/api/next', {}));
@@ -415,6 +636,7 @@ async function poll() {
         while (up && !demos.some(d => inFolder(d, up))) up = up.includes('/') ? up.slice(0, up.lastIndexOf('/')) : '';
         openFolder(up);
       }
+      if ($('settingsDialog').open) fillSettings();
     }
     if (noticeId !== null && state.notice.id !== noticeId && state.notice.text) toast(state.notice.text);
     noticeId = state.notice.id;

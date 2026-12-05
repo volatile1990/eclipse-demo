@@ -1,0 +1,253 @@
+"""Ende-zu-Ende-Tests der Startzentrale: Bereiche, Pegelmessung, Storm-Presets und BEQ.
+
+Läuft gegen einen simulierten Zidoo und eine simulierte StormAudio. Die Testfilme
+erzeugt ffmpeg; ohne ffmpeg werden die Tests übersprungen.
+
+python -m unittest discover -s tests -v
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SHARE = "/mnt/smb/192.168.1.88#Cinema"
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def make_film(path, gain_db):
+    """60 s 5.1 mit Ton im Center (Dialog) und leisem Rauschen auf den anderen Kanälen."""
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=1000:duration=60:sample_rate=48000",
+        "-f", "lavfi", "-i", "anoisesrc=d=60:c=pink:r=48000:a=0.02",
+        "-filter_complex",
+        f"[0]volume={gain_db}dB[c];[1]asplit=5[l][r][lfe][ls][rs];"
+        "[l][r][c][lfe][ls][rs]join=inputs=6:channel_layout=5.1:"
+        "map=0.0-FL|1.0-FR|2.0-FC|3.0-LFE|4.0-BL|5.0-BR[a]",
+        "-map", "[a]", "-c:a", "flac", path], check=True)
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg fehlt")
+class KinoTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        media = os.path.join(cls.tmp.name, "share")
+        for folder in ("Movies", os.path.join("Demos", "Preview"), "Series"):
+            os.makedirs(os.path.join(media, folder))
+        make_film(os.path.join(media, "Movies", "Testfilm.mkv"), -20)
+        make_film(os.path.join(media, "Movies", "Leiser Film.mkv"), -26)
+        open(os.path.join(media, "Demos", "Preview", "Szene.mkv"), "wb").close()
+        open(os.path.join(media, "Series", "Folge.mkv"), "wb").close()
+        data = os.path.join(cls.tmp.name, "data")
+        os.makedirs(data)
+        # Stand vor dem Umbau: nur der Demo-Ordner, IDs relativ dazu.
+        with open(os.path.join(data, "library.json"), "w", encoding="utf-8") as f:
+            json.dump({"order": ["Szene.mkv"], "meta": {"Szene.mkv": {"title": "Alte Szene", "volume": -30}},
+                       "zidooFolder": SHARE + "/Demos/Preview"}, f)
+        cls.media, cls.data = media, data
+        cls.zport, cls.port, cls.tport, cls.hport = free_port(), free_port(), free_port(), free_port()
+        env = dict(os.environ, EDEMO_DATA=data, EDEMO_MEDIA=media, EDEMO_PORT=str(cls.port),
+                   ZIDOO_HOST="127.0.0.1", ZIDOO_PORT=str(cls.zport), PYTHONIOENCODING="utf-8",
+                   EDEMO_SECTIONS="Filme=Movies:film;Demos=Demos/Preview:demo", UNAS_SUBPATH="",
+                   EDEMO_MIGRATE_PREFIX="Demos/Preview",
+                   STORM_HOST="127.0.0.1", STORM_PORT=str(cls.tport), STORM_MAX_VOLUME="-12",
+                   STORM_MSO_URL=f"http://127.0.0.1:{cls.hport}/redirect/mso.php",
+                   BEQ_CATALOGUE_URL=f"http://127.0.0.1:{cls.hport}/beq/")
+        cls.procs = [
+            subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "mock_zidoo.py"), str(cls.zport),
+                              media, ""]),
+            subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "mock_storm.py"), str(cls.tport),
+                              str(cls.hport)]),
+            subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py")], env=env,
+                             stdout=subprocess.DEVNULL),
+        ]
+        cls.wait(lambda s: s["zidoo"]["folder"] == SHARE, 30, "Medienordner")
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in cls.procs:
+            p.terminate()
+            p.wait()
+        cls.tmp.cleanup()
+
+    # ---------------------------------------------------------- Helfer
+    @classmethod
+    def call(cls, path, body=None, base=None):
+        url = (base or f"http://127.0.0.1:{cls.port}") + path
+        req = Request(url, data=None if body is None else json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
+        for _ in range(40):
+            try:
+                with urlopen(req, timeout=40) as r:
+                    return r.status, json.loads(r.read())
+            except HTTPError as e:
+                return e.code, json.loads(e.read())
+            except OSError:
+                time.sleep(0.25)
+        raise AssertionError("Server nicht erreichbar")
+
+    @classmethod
+    def state(cls):
+        return cls.call("/api/state")[1]
+
+    @classmethod
+    def wait(cls, cond, timeout=20, what=""):
+        end = time.time() + timeout
+        while time.time() < end:
+            s = cls.state()
+            if cond(s):
+                return s
+            time.sleep(0.2)
+        raise AssertionError(f"Zeitüberschreitung: {what} | {json.dumps(cls.state(), ensure_ascii=False)[:2000]}")
+
+    def demos(self):
+        return {d["id"]: d for d in self.call("/api/demos")[1]}
+
+    def storm_calls(self):
+        return self.call("/calls", base=f"http://127.0.0.1:{self.hport}")[1]
+
+    def stop(self):
+        self.call("/api/stop", {})
+        self.wait(lambda s: s["playing"] is None and s["active"] is None, what="Stopp")
+
+    def remote_open(self, rel):
+        self.call("/remote-open?" + urlencode({"path": SHARE + "/" + rel}), base=f"http://127.0.0.1:{self.zport}")
+
+    def measured(self):
+        return self.wait(lambda s: s["analysis"]["measured"] >= 2 and not s["analysis"]["current"], 120, "Messung")
+
+    # ----------------------------------------------------------- Tests
+    def test_01_sections_and_migration(self):
+        demos = self.demos()
+        self.assertEqual(set(demos), {"Movies/Testfilm.mkv", "Movies/Leiser Film.mkv", "Demos/Preview/Szene.mkv"})
+        self.assertEqual((demos["Movies/Testfilm.mkv"]["folder"], demos["Movies/Testfilm.mkv"]["section"]),
+                         ("Filme", "film"))
+        scene = demos["Demos/Preview/Szene.mkv"]
+        self.assertEqual((scene["folder"], scene["section"], scene["title"], scene["volume"]),
+                         ("Demos", "demo", "Alte Szene", -30))
+        with open(os.path.join(self.data, "library.json"), encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["layout"], 2)
+        self.assertEqual(saved["zidooFolder"], SHARE)
+
+    def test_02_loudness_suggestions(self):
+        self.measured()
+        demos = self.demos()
+        loud, quiet = demos["Movies/Testfilm.mkv"], demos["Movies/Leiser Film.mkv"]
+        self.assertEqual(loud["analysis"]["method"], "center")
+        self.assertAlmostEqual(loud["analysis"]["lufs"] - quiet["analysis"]["lufs"], 6.0, delta=0.3)
+        # Ohne eigene Lautstärke: Grundlautstärke −17 für den Median, ±3 dB für die beiden Filme.
+        self.assertAlmostEqual(quiet["volumeSuggested"] - loud["volumeSuggested"], 6.0, delta=0.5)
+        self.assertAlmostEqual((quiet["volumeSuggested"] + loud["volumeSuggested"]) / 2, -17.0, delta=0.5)
+        # Eine eigene Lautstärke wird zum Bezug für die anderen Filme.
+        self.assertEqual(self.call("/api/demos", {"id": loud["id"], "volume": -25})[0], 200)
+        quiet = self.demos()["Movies/Leiser Film.mkv"]
+        self.assertAlmostEqual(quiet["volumeSuggested"], -19.0, delta=0.5)
+        self.assertEqual(self.state()["analysis"]["calibration"], 1)
+        self.assertEqual(self.call("/api/demos", {"id": loud["id"]})[0], 200)
+
+    def test_03_beq_search_and_assignment(self):
+        self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
+        code, res = self.call("/api/beq/search?" + urlencode({"q": "testfilm 2020", "id": "Movies/Testfilm.mkv"}))
+        self.assertEqual(code, 200, res)
+        self.assertEqual(res["results"][0]["digest"], "d-testfilm")
+        self.assertNotIn("d-tv", [r["digest"] for r in res["results"]])   # Serien bleiben draußen
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "gibt-es-nicht"})[0], 400)
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
+        film = self.demos()["Movies/Testfilm.mkv"]
+        self.assertEqual(film["beq"]["title"], "Testfilm")
+
+    def test_04_start_loads_beq_then_switches_back(self):
+        self.addCleanup(self.stop)
+        self.measured()
+        self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
+        self.assertEqual(self.call("/api/settings", {"subCount": 2})[0], 200)
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
+        before = len(self.storm_calls()["calls"])
+        self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
+        calls = self.storm_calls()["calls"][before:]
+        mso = [c["mso"] for c in calls if "mso" in c]
+        self.assertEqual(len(mso), 1, calls)
+        self.assertEqual(mso[0]["global"]["profile_name"], "BEQ")
+        self.assertEqual(len(mso[0]["Sub"]), 2)
+        self.assertEqual(mso[0]["Sub"][0]["eq"][0], {"ftype": "Low Shelf", "f": 22.0, "g": 5.0, "q": 0.9})
+        tcp = [c["tcp"] for c in calls if "tcp" in c and c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
+        self.assertIn("ssp.preset.[2]", tcp)                      # BEQ-Preset gewählt
+        self.assertTrue(tcp[-1].startswith("ssp.vol.["), tcp)     # Lautstärke zuletzt
+        self.assertLessEqual(self.storm_calls()["state"]["vol"], -12)
+        self.assertEqual(self.storm_calls()["state"]["preset"], 2)
+        self.wait(lambda s: s["active"] and s["active"]["phase"] == "running", what="Film läuft")
+
+        # Ein Film ohne BEQ schaltet zurück auf das Preset davor.
+        before = len(self.storm_calls()["calls"])
+        self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)
+        calls = self.storm_calls()["calls"][before:]
+        self.assertFalse(any("mso" in c for c in calls))
+        self.assertEqual(self.storm_calls()["state"]["preset"], 1)
+
+    def test_05_remote_start_applies_settings(self):
+        self.addCleanup(self.stop)
+        self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
+        self.stop()
+        before = len(self.storm_calls()["calls"])
+        self.remote_open("Movies/Testfilm.mkv")
+        end = time.time() + 15
+        while time.time() < end and not any("mso" in c for c in self.storm_calls()["calls"][before:]):
+            time.sleep(0.3)
+        self.assertTrue(any("mso" in c for c in self.storm_calls()["calls"][before:]), "kein BEQ-Import")
+        self.wait(lambda s: s["storm"]["last"] and s["storm"]["last"]["beq"] == "Testfilm", 10, "Storm gesetzt")
+        self.assertEqual(self.storm_calls()["state"]["preset"], 2)
+        # Unbekannter Titel (Serie) über die Fernbedienung: zurück vom BEQ-Preset.
+        self.remote_open("Series/Folge.mkv")
+        end = time.time() + 15
+        while time.time() < end and self.storm_calls()["state"]["preset"] != 1:
+            time.sleep(0.3)
+        self.assertEqual(self.storm_calls()["state"]["preset"], 1)
+        # Derselbe Titel läuft weiter: nichts wird erneut gesetzt.
+        def changes():
+            return [c for c in self.storm_calls()["calls"]
+                    if "mso" in c or c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
+        count = len(changes())
+        time.sleep(4)
+        self.assertEqual(len(changes()), count)
+
+    def test_06_settings_validation_and_presets(self):
+        s = self.state()
+        self.assertEqual([p["name"] for p in s["storm"]["presets"]] or ["Film", "BEQ", "Musik"],
+                         ["Film", "BEQ", "Musik"])
+        self.assertEqual(self.call("/api/storm/refresh", {})[0], 200)
+        self.assertEqual([p["name"] for p in self.state()["storm"]["presets"]], ["Film", "BEQ", "Musik"])
+        self.assertEqual(self.call("/api/settings", {"basePreset": "BEQ"})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"baseVolume": 3})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"subCount": 0})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"basePreset": "Film"})[0], 200)
+        self.assertEqual(self.state()["settings"]["basePreset"], "Film")
+
+    def test_07_play_all_only_demos(self):
+        self.addCleanup(self.stop)
+        self.assertEqual(self.call("/api/playall", {"folder": "Filme"})[0], 400)
+        code, body = self.call("/api/playall", {})
+        self.assertEqual(code, 200, body)
+        s = self.wait(lambda s: s["active"] is not None, what="Demo")
+        self.assertEqual((s["active"]["id"], s["active"]["count"]), ("Demos/Preview/Szene.mkv", 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

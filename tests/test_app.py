@@ -193,7 +193,7 @@ class EclipseDemoTest(unittest.TestCase):
         self.assertEqual(self.call("/api/folder", {"path": "/tmp/ramfs/smb"})[0], 400)
         with urlopen(f"http://127.0.0.1:{self.port}/") as r:
             self.assertIn("default-src 'self'", r.headers["Content-Security-Policy"])
-            self.assertIn(b"Eclipse Demo", r.read())
+            self.assertIn(b"Eclipse Kino", r.read())
 
     def test_09_play_folder_recursive(self):
         self.call("/api/playall", {"folder": "Musik"})

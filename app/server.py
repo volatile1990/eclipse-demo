@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Eclipse Demo: Demo-Szenen und Musik per Kachel am Zidoo abspielen.
+"""Eclipse Kino: Filme, Demo-Szenen und Musik per Kachel am Zidoo starten.
 
-Die Auswahl ergibt sich aus einem Ordner (auf dem Heimserver als UNAS-Freigabe
-eingehängt). Jede Datei dort ist eine Demo; Unterordner werden zu Kategorien.
-Der Zidoo spielt die Dateien direkt von derselben Freigabe; dieser Dienst sagt
-ihm nur, welche Datei er öffnen soll, springt zur Startzeit und hält am Ende an.
+Die Auswahl ergibt sich aus Ordnern der UNAS-Freigabe (auf dem Heimserver
+eingehängt), aufgeteilt in Bereiche wie „Filme“ und „Demos“. Der Zidoo spielt
+die Dateien direkt von derselben Freigabe; dieser Dienst sagt ihm nur, welche
+Datei er öffnen soll, springt zur Startzeit und hält am Ende an.
 
-Nur Python-Standardbibliothek. Konfiguration über Umgebungsvariablen (README).
+Vor dem Start stellt er die StormAudio ein: Lautstärke (von Hand oder aus der
+Pegelmessung), Preset und auf Wunsch BEQ-Filter aus dem BEQ-Katalog, die per
+MSO-Import in ein eigenes Storm-Profil geschrieben werden.
+
+Nur Python-Standardbibliothek (plus ffmpeg für die Pegelmessung).
+Konfiguration über Umgebungsvariablen (README).
 """
 import json
 import os
-import socket
+import statistics
 import sys
 import threading
 import time
@@ -20,7 +25,13 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import urlopen
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import beq  # noqa: E402
+import loudness  # noqa: E402
+import storm  # noqa: E402
+
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+APP_NAME = os.environ.get("EDEMO_NAME", "Eclipse Kino")
 DATA = os.environ.get("EDEMO_DATA", "/data")
 MEDIA = os.environ.get("EDEMO_MEDIA", "/media")
 REQUIRE_MOUNT = os.environ.get("EDEMO_REQUIRE_MOUNT", "") == "1"
@@ -32,14 +43,56 @@ UNAS_HOSTS = [h.strip().lower() for h in
 UNAS_SHARE = os.environ.get("UNAS_SHARE", "Cinema")
 UNAS_SUBPATH = os.environ.get("UNAS_SUBPATH", "Demos/Preview").strip("/")
 FOLDER_LABEL = os.environ.get("EDEMO_FOLDER_LABEL", r"\\unas.home.arpa\Cinema\Demos\Preview")
+MIGRATE_PREFIX = os.environ.get("EDEMO_MIGRATE_PREFIX", "").strip("/")
 STORM_HOST = os.environ.get("STORM_HOST", "")
+STORM_PORT = int(os.environ.get("STORM_PORT", "23"))
 STORM_MAX_VOLUME = float(os.environ.get("STORM_MAX_VOLUME", "-15"))
+STORM_MSO_URL = os.environ.get("STORM_MSO_URL") or (f"https://{STORM_HOST}/mso.php" if STORM_HOST else "")
+STORM_WEB_USER = os.environ.get("STORM_WEB_USER", "")
+STORM_WEB_PASSWORD = os.environ.get("STORM_WEB_PASSWORD", "")
+STORM_SUB_COUNT = int(os.environ.get("STORM_SUB_COUNT", "1"))
+BEQ_ENABLED = os.environ.get("BEQ_ENABLED", "1" if STORM_HOST else "0") == "1"
+BEQ_CATALOGUE_URL = os.environ.get("BEQ_CATALOGUE_URL",
+                                   "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/docs/")
+ANALYSE_ENABLED = os.environ.get("EDEMO_ANALYSE", "1") == "1"
+FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 HA_URL = os.environ.get("HA_URL", "https://homeassistant.home.arpa/dashboard-kino/controller")
 LIBRARY_FILE = os.path.join(DATA, "library.json")
+ANALYSIS_FILE = os.path.join(DATA, "analysis.json")
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts", ".mts", ".avi", ".webm", ".iso", ".wmv"}
 AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".aac", ".dsf", ".dff", ".ogg", ".opus",
              ".wv", ".ape", ".aiff", ".aif", ".mka", ".ac3", ".eac3", ".dts", ".thd", ".mlp"}
+DEFAULT_SETTINGS = {
+    "autoVolume": True,        # Filme ohne eigene Lautstärke bekommen den Messvorschlag
+    "baseVolume": -17.0,       # Lautstärke für einen Film mit durchschnittlichem Dialogpegel
+    "applyOnRemote": True,     # Einstellungen auch beim Start über die Fernbedienung setzen
+    "beqPreset": "BEQ",        # Storm-Preset, das zum BEQ-Profil gehört
+    "beqProfile": "BEQ",       # Profilname, unter dem der MSO-Import die Filter ablegt
+    "basePreset": "",          # Preset ohne BEQ; leer = das zuletzt benutzte
+    "subCount": STORM_SUB_COUNT,
+    "dialnorm": True,          # Dialnorm von Dolby-Spuren in den Pegel einrechnen
+}
+
+
+def parse_sections(text):
+    """"Filme=Movies:film;Demos=Demos/Preview:demo" → [(Anzeige, Pfad, Art)]."""
+    out = []
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        label, _, rest = part.partition("=")
+        path, _, kind = rest.partition(":")
+        kind = kind.strip() or "demo"
+        if kind not in ("film", "demo"):
+            raise SystemExit(f"EDEMO_SECTIONS: Art „{kind}“ unbekannt (film oder demo).")
+        out.append((label.strip(), path.strip().strip("/"), kind))
+    return out or [("", "", "demo")]
+
+
+SECTIONS = parse_sections(os.environ.get("EDEMO_SECTIONS", ""))
 
 
 class ZidooError(Exception):
@@ -64,36 +117,66 @@ def decode_zidoo_path(value):
 
 # ---------------------------------------------------------------- Speicher
 
-def load_library():
+def load_json(path, default):
     try:
-        with open(LIBRARY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
     except FileNotFoundError:
-        data = {}
+        return default
     except ValueError as e:
-        sys.exit(f"{LIBRARY_FILE} ist kein gültiges JSON: {e}")
-    return {"order": list(data.get("order") or []), "meta": dict(data.get("meta") or {}),
-            "zidooFolder": decode_zidoo_path(data.get("zidooFolder"))}
+        sys.exit(f"{path} ist kein gültiges JSON: {e}")
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def load_library():
+    data = load_json(LIBRARY_FILE, {})
+    lib = {"order": list(data.get("order") or []), "meta": dict(data.get("meta") or {}),
+           "zidooFolder": decode_zidoo_path(data.get("zidooFolder")),
+           "settings": {**DEFAULT_SETTINGS, **(data.get("settings") or {})},
+           "stormPrevPreset": data.get("stormPrevPreset"),
+           "layout": int(data.get("layout") or 1)}
+    migrated = False
+    if MIGRATE_PREFIX and lib["layout"] < 2:
+        # Früher lag nur der Demo-Ordner im Container; jetzt die ganze Freigabe.
+        p = MIGRATE_PREFIX
+        lib["order"] = [f"{p}/{x}" for x in lib["order"]]
+        lib["meta"] = {f"{p}/{k}": v for k, v in lib["meta"].items()}
+        folder = lib["zidooFolder"].rstrip("/")
+        lib["zidooFolder"] = folder[:-len(p) - 1] if folder.lower().endswith("/" + p.lower()) else ""
+        lib["layout"] = 2
+        migrated = bool(data)
+    return lib, migrated
 
 
 def save_library():
-    tmp = LIBRARY_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(library, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, LIBRARY_FILE)
+    save_json(LIBRARY_FILE, library)
 
 
-library = load_library()
+library, library_migrated = load_library()
+analysis = dict(load_json(ANALYSIS_FILE, {}))
 state_lock = threading.RLock()
 command_lock = threading.RLock()
+storm_lock = threading.Lock()
 status = {"online": False, "np": None, "model": "", "generation": 0, "token": None}
-files = []            # gescannte Dateien: {"id", "kind", "folder"}
+files = []            # gescannte Dateien: {"id", "kind", "folder", "section"}
 media_ok = True
 active = None         # laufende, von hier gestartete Demo
 generation = 0        # steigt mit jedem Start/Stopp; entwertet ältere Aktionen
 notice = {"id": 0, "text": ""}
 version = 1           # steigt, wenn sich Dateien oder Einstellungen ändern
 folder_search = {"running": False, "last": 0.0, "result": ""}
+storm_state = {"presets": [], "current": None, "checked": 0.0, "error": "", "last": None}
+analysis_state = {"current": None, "error": "", "wake": threading.Event()}
+seen = {"path": None, "at": 0.0}   # zuletzt am Zidoo gesehener Titel (Fernbedienungsstart)
+preparing = {"text": ""}
+catalogue = beq.Catalogue(DATA, BEQ_CATALOGUE_URL) if BEQ_ENABLED else None
+beq_wake = threading.Event()
 
 
 def bump():
@@ -108,21 +191,33 @@ def set_notice(text):
     log(text)
 
 
+def settings():
+    return library["settings"]
+
+
 # ------------------------------------------------------------- Dateiordner
 
 def scan_media():
     found = []
-    for root, dirs, names in os.walk(MEDIA):
-        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "@", "#")))
-        for name in names:
-            if name.startswith("."):
-                continue
-            ext = os.path.splitext(name)[1].lower()
-            if ext not in VIDEO_EXT and ext not in AUDIO_EXT:
-                continue
-            rel = os.path.relpath(os.path.join(root, name), MEDIA).replace(os.sep, "/")
-            folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
-            found.append({"id": rel, "kind": "music" if ext in AUDIO_EXT else "video", "folder": folder})
+    for label, rel, section in SECTIONS:
+        base = os.path.join(MEDIA, *rel.split("/")) if rel else MEDIA
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, names in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if not d.startswith((".", "@", "#")))
+            for name in names:
+                if name.startswith("."):
+                    continue
+                ext = os.path.splitext(name)[1].lower()
+                if ext not in VIDEO_EXT and ext not in AUDIO_EXT:
+                    continue
+                full = os.path.join(root, name)
+                file_id = os.path.relpath(full, MEDIA).replace(os.sep, "/")
+                inner = os.path.relpath(root, base).replace(os.sep, "/")
+                inner = "" if inner == "." else inner
+                folder = "/".join(p for p in (label, inner) if p)
+                found.append({"id": file_id, "kind": "music" if ext in AUDIO_EXT else "video",
+                              "folder": folder, "section": section})
     found.sort(key=lambda f: f["id"].lower())
     return found
 
@@ -132,9 +227,74 @@ def nice_title(rel):
     return " ".join(base.replace("_", " ").split())
 
 
-def demo_view(f):
+def track_label(t):
+    if not t:
+        return ""
+    hint = beq.audio_hint(t)
+    parts = [hint or t["codec"].upper()]
+    if t.get("language"):
+        parts.append(t["language"])
+    if t.get("title"):
+        parts.append(t["title"])
+    return " · ".join(parts)
+
+
+def analysis_view(file_id):
+    a = analysis.get(file_id)
+    if not a:
+        return {"status": "pending"}
+    if a.get("status") != "ok":
+        return {"status": a.get("status") or "error", "error": a.get("error") or ""}
+    track = next((t for t in a.get("tracks") or [] if t["index"] == a.get("track")), None)
+    return {"status": "ok", "lufs": a.get("lufs"), "lra": a.get("lra"), "method": a.get("method"),
+            "dialnorm": a.get("dialnorm"), "effective": film_lufs(a),
+            "track": track_label(track), "tracks": [track_label(t) for t in a.get("tracks") or []],
+            "audioHint": beq.audio_hint(track)}
+
+
+def film_lufs(a):
+    if not a or a.get("status") != "ok":
+        return None
+    return loudness.effective_lufs(a, settings().get("dialnorm", True))
+
+
+def volume_model():
+    """Bezugswert für Vorschläge: Lautstärke + Dialogpegel ist für alle Filme gleich."""
+    lufs = {}
+    for f in files:
+        if f["section"] != "film":
+            continue
+        value = film_lufs(analysis.get(f["id"]))
+        if value is not None:
+            lufs[f["id"]] = value
+    if not lufs:
+        return None, 0
+    manual = [library["meta"][i]["volume"] + l for i, l in lufs.items()
+              if library["meta"].get(i, {}).get("volume") is not None]
+    if manual:
+        return statistics.median(manual), len(manual)
+    return float(settings()["baseVolume"]) + statistics.median(lufs.values()), 0
+
+
+def suggest(file_id, model):
+    if model is None:
+        return None
+    lufs = film_lufs(analysis.get(file_id))
+    if lufs is None:
+        return None
+    value = round((model - lufs) * 2) / 2
+    return max(-70.0, min(STORM_MAX_VOLUME, value))
+
+
+def demo_view(f, model=None):
     m = library["meta"].get(f["id"], {})
     default_cat = "Musik" if f["kind"] == "music" else "Film"
+    beq_digest = m.get("beq")
+    beq_info = None
+    if beq_digest and beq_digest != "none" and catalogue:
+        entry = catalogue.get(beq_digest)
+        beq_info = beq.public(entry) if entry else {"digest": beq_digest, "missing": True,
+                                                    "title": m.get("beqTitle") or ""}
     return {
         "id": f["id"],
         "title": m.get("title") or nice_title(f["id"]),
@@ -142,9 +302,14 @@ def demo_view(f):
         "category": m.get("category") or default_cat,
         "folder": f["folder"],
         "kind": f["kind"],
+        "section": f["section"],
         "start": float(m.get("start") or 0),
         "end": m.get("end"),
         "volume": m.get("volume"),
+        "volumeSuggested": suggest(f["id"], model) if f["section"] == "film" else None,
+        "preset": m.get("preset"),
+        "beq": "none" if beq_digest == "none" else (beq_info or None),
+        "analysis": analysis_view(f["id"]),
     }
 
 
@@ -157,7 +322,8 @@ def ordered_demos():
     # Erst die Dateien eines Ordners, dann seine Unterordner alphabetisch (rekursiv);
     # innerhalb eines Ordners gilt die eingestellte Reihenfolge (sort ist stabil).
     ordered.sort(key=lambda f: tuple(c.casefold() for c in f["folder"].split("/") if c))
-    return [demo_view(f) for f in ordered]
+    model, _ = volume_model()
+    return [demo_view(f, model) for f in ordered]
 
 
 def media_loop():
@@ -170,12 +336,13 @@ def media_loop():
             found = scan_media() if ok else []
         except OSError as e:
             found, ok = [], False
-            log(f"Demo-Ordner nicht lesbar: {e}")
+            log(f"Medienordner nicht lesbar: {e}")
         sig = json.dumps(found)
         with state_lock:
             if sig != signature or ok != media_ok:
                 signature, files, media_ok = sig, found, ok
                 bump()
+                analysis_state["wake"].set()
         time.sleep(10)
 
 
@@ -277,10 +444,25 @@ def zidoo_path(rel):
     return library["zidooFolder"].rstrip("/") + "/" + rel
 
 
-# ----------------------------------------------- Demo-Ordner auf dem Zidoo
+def file_for_path(path):
+    """Welche Datei der Bibliothek spielt der Zidoo gerade? None, wenn keine."""
+    p = norm(unquote(path or ""))
+    if not p:
+        return None
+    with state_lock:
+        candidates = list(files)
+    for f in candidates:
+        if p.endswith("/" + f["id"].lower()):
+            return f
+    name = p.rsplit("/", 1)[-1]
+    same = [f for f in candidates if f["id"].rsplit("/", 1)[-1].lower() == name]
+    return same[0] if len(same) == 1 else None
+
+
+# ------------------------------------------- Medienordner auf dem Zidoo
 
 def folder_matches(path):
-    """Ist `path` auf dem Zidoo derselbe Ordner wie unser Demo-Ordner?"""
+    """Ist `path` auf dem Zidoo derselbe Ordner wie unser Medienordner?"""
     try:
         res = file_list(path)
     except ZidooError:
@@ -302,13 +484,17 @@ def is_unas(text):
 
 def find_folder():
     sub = UNAS_SUBPATH
+
+    def below(base):
+        return f"{base}/{sub}" if sub else base
+
     candidates = []
     for dev in file_devices():
         path, dtype = dev["path"], dev.get("type")
         if not path:
             continue
         if dtype in (1004, 1005) or is_unas(path) or UNAS_SHARE.lower() in path.lower():
-            candidates += [f"{path}/{UNAS_SHARE}/{sub}", f"{path}/{sub}"]
+            candidates += [below(f"{path}/{UNAS_SHARE}"), below(path)]
         if dtype in (1004, 1005):
             for host in file_hosts(path, dtype):
                 host_path = host["ip"]
@@ -319,11 +505,11 @@ def find_folder():
                     name = (share.get("name") or "").rsplit("/", 1)[-1].lower()
                     spath = share["path"]
                     if spath and (name == UNAS_SHARE.lower() or norm(spath).endswith(UNAS_SHARE.lower())):
-                        candidates.insert(0, f"{spath}/{sub}")
-    seen = set()
+                        candidates.insert(0, below(spath))
+    seen_paths = set()
     for c in candidates:
-        if c not in seen:
-            seen.add(c)
+        if c not in seen_paths:
+            seen_paths.add(c)
             if folder_matches(c):
                 return c
     return ""
@@ -342,9 +528,9 @@ def search_folder(reason):
                 library["zidooFolder"] = found
                 save_library()
                 bump()
-                log(f"Demo-Ordner auf dem Zidoo: {found}")
+                log(f"Medienordner auf dem Zidoo: {found}")
         if not found and reason == "manual":
-            set_notice("Eclipse Demo hat den Demo-Ordner auf dem Zidoo nicht gefunden.")
+            set_notice(f"{APP_NAME} hat den Medienordner auf dem Zidoo nicht gefunden.")
     except ZidooError as e:
         if reason == "manual":
             set_notice(str(e))
@@ -375,22 +561,112 @@ def browse(path, via, ftype):
 
 # -------------------------------------------------------------- StormAudio
 
-def storm_volume(db):
-    db = min(float(db), STORM_MAX_VOLUME)
-    with socket.create_connection((STORM_HOST, 23), 2) as s:
-        s.sendall(f"ssp.vol.[{db:.1f}]\n".encode("ascii"))
-        s.settimeout(0.3)
+def storm_refresh():
+    """Liest die Presets der Storm. Fehler landen im Zustand, nicht als Ausnahme."""
+    if not STORM_HOST:
+        return
+    with storm_lock:
         try:
-            s.recv(1024)
-        except OSError:
-            pass
+            plist, current = storm.presets(STORM_HOST, STORM_PORT)
+            with state_lock:
+                changed = plist != storm_state["presets"] or current != storm_state["current"]
+                storm_state.update(presets=plist, current=current, error="", checked=time.time())
+        except storm.StormError as e:
+            with state_lock:
+                changed = storm_state["error"] != str(e)
+                storm_state.update(error=str(e), checked=time.time())
+    if changed:
+        with state_lock:
+            bump()
+
+
+def effective_volume(demo):
+    if demo.get("volume") is not None:
+        return float(demo["volume"])
+    if demo.get("section") == "film" and settings()["autoVolume"] and demo.get("volumeSuggested") is not None:
+        return float(demo["volumeSuggested"])
+    return None
+
+
+def set_preparing(text):
+    with state_lock:
+        preparing["text"] = text
+
+
+def apply_storm(demo):
+    """Stellt die Storm für einen Titel ein: BEQ oder Preset, dann Lautstärke.
+
+    Läuft ein Titel ohne BEQ, während das BEQ-Preset aktiv ist, geht es zurück
+    auf das Preset ohne BEQ. Fehler werden als Hinweis gemeldet; der Film startet
+    trotzdem.
+    """
+    if not STORM_HOST:
+        return
+    s = settings()
+    meta = library["meta"].get(demo["id"], {}) if demo.get("id") else {}
+    digest = meta.get("beq") if catalogue else None
+    preset_name = meta.get("preset") or ""
+    volume = effective_volume(demo)
+    if volume is not None:
+        volume = min(volume, STORM_MAX_VOLUME)
+    with storm_lock:
+        try:
+            plist, current = storm.presets(STORM_HOST, STORM_PORT)
+            ids = {p["name"].casefold(): p["id"] for p in plist}
+            names = {p["id"]: p["name"] for p in plist}
+            beq_id = ids.get((s["beqPreset"] or "").casefold()) if s["beqPreset"] else None
+            if current is not None and current != beq_id and current != library.get("stormPrevPreset"):
+                with state_lock:
+                    library["stormPrevPreset"] = current
+                    save_library()
+            base_id = ids.get(s["basePreset"].casefold()) if s["basePreset"] else library.get("stormPrevPreset")
+            if base_id not in names:
+                base_id = None
+            target, beq_title = None, ""
+            entry = catalogue.get(digest) if digest and digest != "none" else None
+            if digest and digest != "none" and not entry:
+                set_notice(f"„{demo['title']}“: Der BEQ-Eintrag steht nicht mehr im Katalog; ohne BEQ gestartet.")
+            if entry and beq_id is None:
+                set_notice(f"In der Storm gibt es kein Preset „{s['beqPreset']}“. BEQ nicht geladen.")
+                entry = None
+            if entry:
+                if current == beq_id and base_id is not None:
+                    # Der Import übernimmt den aktuellen Zustand der Storm; der soll ohne BEQ sein.
+                    storm.apply(STORM_HOST, STORM_PORT, preset_id=base_id)
+                set_preparing("BEQ-Filter werden in die Storm geladen …")
+                storm.mso_import(STORM_MSO_URL, storm.mso_payload(entry, s["beqProfile"], s["subCount"]),
+                                 STORM_WEB_USER, STORM_WEB_PASSWORD)
+                target, beq_title = beq_id, entry["title"]
+            elif preset_name:
+                target = ids.get(preset_name.casefold())
+                if target is None:
+                    set_notice(f"In der Storm gibt es kein Preset „{preset_name}“ mehr.")
+            elif beq_id is not None and current == beq_id:
+                target = base_id
+                if target is None:
+                    set_notice("Das BEQ-Preset ist noch aktiv; unter Einstellungen ein Preset ohne BEQ wählen.")
+            if target is None and volume is None:
+                return
+            set_preparing("StormAudio wird eingestellt …")
+            now = storm.apply(STORM_HOST, STORM_PORT, preset_id=target, volume=volume)
+            with state_lock:
+                storm_state.update(current=now, presets=plist, error="", checked=time.time(), last={
+                    "title": demo.get("title") or "", "preset": names.get(now, ""), "beq": beq_title,
+                    "volume": volume, "at": time.time()})
+                bump()
+        except storm.StormError as e:
+            set_notice(str(e))
+            with state_lock:
+                storm_state["error"] = str(e)
+        finally:
+            set_preparing("")
 
 
 # -------------------------------------------------------------- Wiedergabe
 
 def snapshot(demo):
     if not library["zidooFolder"]:
-        raise ValueError("Der Demo-Ordner auf dem Zidoo ist noch nicht gefunden. "
+        raise ValueError("Der Medienordner auf dem Zidoo ist noch nicht gefunden. "
                          "Schalte das Kino ein und warte einen Moment.")
     return {**demo, "path": zidoo_path(demo["id"])}
 
@@ -401,17 +677,15 @@ def start_demo(demo, queue=None, index=0):
         with state_lock:
             active = None
             generation += 1
-        if demo.get("volume") is not None and STORM_HOST:
-            try:
-                storm_volume(demo["volume"])
-            except OSError as e:
-                set_notice(f"StormAudio nicht erreichbar, Lautstärke unverändert ({e}).")
+            seen.update(path=demo["path"], at=time.time())
+        apply_storm(demo)
         res = zidoo_get("ZidooFileControl/openFile?path=" + quote(demo["path"], safe="/")
                         + "&videoplaymode=0", timeout=8)
         if res.get("status") != 200:
             raise ZidooError(f"Der Zidoo konnte „{demo['title']}“ nicht öffnen "
                              f"(Antwort: {res.get('status', 'keine')}).")
         with state_lock:
+            seen.update(path=demo["path"], at=time.time())
             active = {"demo": demo, "phase": "starting", "since": time.time(), "seeks": 0,
                       "seekAt": 0.0, "lastPos": 0, "lastDur": 0, "idle": 0, "offline": 0,
                       "queue": queue or [], "index": index}
@@ -510,6 +784,23 @@ def _advance(a, stop):
     return ("stop", generation) if stop else None
 
 
+def remote_start(np, now):
+    """Unter state_lock: Hat jemand am Zidoo selbst einen neuen Titel gestartet?"""
+    if not seen.get("primed"):
+        # Erster Blick nach dem Dienststart: was schon läuft, bleibt unangetastet.
+        seen["primed"] = True
+        if np and np["path"]:
+            seen.update(path=np["path"], at=now)
+        return None
+    if not np or not np["path"]:
+        return None
+    fresh = not same_file(np["path"], seen["path"]) or now - seen["at"] > 90
+    seen.update(path=np["path"], at=now)
+    if not fresh or active or not settings()["applyOnRemote"] or not STORM_HOST:
+        return None
+    return ("remote", generation, np["path"])
+
+
 def engine_step():
     global active
     try:
@@ -528,10 +819,11 @@ def engine_step():
         np, online = None, False
     with state_lock:
         publish_playing(np, online)
+        now = time.time()
+        remote = remote_start(np, now) if online else None
         a = active
         if not a:
-            return None
-        now = time.time()
+            return remote
         if not online:
             a["offline"] += 1
             if a["offline"] > 8:
@@ -609,6 +901,13 @@ def run_action(action):
             zidoo_key("Key.MediaStop")
         elif kind == "play":
             start_demo(action[2], action[3], action[4])
+        elif kind == "remote":
+            f = file_for_path(action[2])
+            demo = None
+            if f:
+                model, _ = volume_model()
+                demo = demo_view(f, model)
+            apply_storm(demo or {"id": None, "title": action[2].rsplit("/", 1)[-1]})
     except ZidooError as e:
         set_notice(str(e))
 
@@ -628,7 +927,8 @@ def engine_loop():
 
 
 def folder_loop():
-    """Sucht den Demo-Ordner auf dem Zidoo, sobald der erreichbar ist und ihn noch nicht kennt."""
+    """Sucht den Medienordner auf dem Zidoo, sobald der erreichbar ist und ihn noch nicht kennt."""
+    last_storm = 0.0
     while True:
         time.sleep(5)
         with state_lock:
@@ -642,6 +942,86 @@ def folder_loop():
                 bump()
             except ZidooError:
                 pass
+        # Presets der Storm aktuell halten, solange das Kino an ist.
+        if STORM_HOST and status["online"] and time.time() - last_storm > 300:
+            last_storm = time.time()
+            storm_refresh()
+
+
+# ----------------------------------------------------------- Pegelmessung
+
+def file_signature(file_id):
+    st = os.stat(os.path.join(MEDIA, *file_id.split("/")))
+    return st.st_size, int(st.st_mtime)
+
+
+def analysis_due():
+    with state_lock:
+        candidates = [f for f in files if f["kind"] == "video" or f["section"] == "film"]
+    for f in candidates:
+        a = analysis.get(f["id"])
+        try:
+            size, mtime = file_signature(f["id"])
+        except OSError:
+            continue
+        if not a or a.get("size") != size or a.get("mtime") != mtime:
+            return f, size, mtime
+    return None
+
+
+def analysis_loop():
+    """Misst Datei für Datei, aber nie während der Zidoo etwas abspielt (gleiche UNAS)."""
+    wake = analysis_state["wake"]
+    while True:
+        wake.wait(30)
+        wake.clear()
+        while True:
+            with state_lock:
+                busy = status["np"] is not None or active is not None or not media_ok
+            if busy:
+                break
+            due = analysis_due()
+            if not due:
+                break
+            f, size, mtime = due
+            with state_lock:
+                analysis_state["current"] = f["id"]
+                bump()
+            started = time.time()
+            try:
+                result = loudness.analyse(FFPROBE, FFMPEG, os.path.join(MEDIA, *f["id"].split("/")))
+                result["status"] = "ok"
+            except loudness.AnalyseError as e:
+                result = {"status": "error", "error": str(e)}
+            except (OSError, ValueError) as e:
+                result = {"status": "error", "error": f"Messung fehlgeschlagen: {e}"}
+            result.update(size=size, mtime=mtime, at=int(time.time()), seconds=round(time.time() - started, 1))
+            with state_lock:
+                analysis[f["id"]] = result
+                analysis_state["current"] = None
+                save_json(ANALYSIS_FILE, analysis)
+                bump()
+            log(f"Pegel gemessen: {f['id']} → {result.get('lufs', result.get('error'))}")
+            time.sleep(2)
+
+
+def beq_loop():
+    time.sleep(5)
+    while True:
+        retry = 24 * 3600
+        try:
+            if catalogue.refresh(force=beq_wake.is_set()):
+                log(f"BEQ-Katalog geladen: {catalogue.status}")
+            with state_lock:
+                bump()
+        except Exception as e:  # noqa: BLE001 – Netz, JSON, Speicher
+            catalogue.status = f"Katalog nicht geladen ({e})"
+            log(catalogue.status)
+            retry = 3600
+            with state_lock:
+                bump()
+        beq_wake.clear()
+        beq_wake.wait(retry)
 
 
 # ------------------------------------------------------------------ API
@@ -650,7 +1030,7 @@ def find_demo(demo_id):
     for d in ordered_demos():
         if d["id"] == demo_id:
             return d
-    raise ValueError("Diese Datei liegt nicht mehr im Demo-Ordner.")
+    raise ValueError("Diese Datei liegt nicht mehr im Medienordner.")
 
 
 def api_save_demo(body):
@@ -667,10 +1047,20 @@ def api_save_demo(body):
         raise ValueError("Das Ende muss nach dem Start liegen.")
     if volume is not None and not -100 <= volume <= 0:
         raise ValueError("Die Lautstärke muss zwischen -100 und 0 dB liegen.")
+    preset = str(body.get("preset") or "").strip() or None
+    digest = body.get("beq")
+    beq_title = None
+    if digest not in (None, "", "none"):
+        digest = str(digest)
+        entry = catalogue.get(digest) if catalogue else None
+        if not entry:
+            raise ValueError("Diesen BEQ-Eintrag gibt es im Katalog nicht.")
+        beq_title = f"{entry['title']} ({entry['year']})"
     meta = {"title": title if title and title != nice_title(demo["id"]) else None,
             "subtitle": str(body.get("subtitle") or "").strip() or None,
             "category": str(body.get("category") or "").strip() or None,
-            "start": start or None, "end": end, "volume": volume}
+            "start": start or None, "end": end, "volume": volume,
+            "preset": preset, "beq": digest or None, "beqTitle": beq_title}
     meta = {k: v for k, v in meta.items() if v is not None}
     with state_lock:
         if meta:
@@ -679,6 +1069,68 @@ def api_save_demo(body):
             library["meta"].pop(demo["id"], None)
         save_library()
         bump()
+
+
+def api_settings(body):
+    s = dict(settings())
+    if "autoVolume" in body:
+        s["autoVolume"] = bool(body["autoVolume"])
+    if "applyOnRemote" in body:
+        s["applyOnRemote"] = bool(body["applyOnRemote"])
+    if "dialnorm" in body:
+        s["dialnorm"] = bool(body["dialnorm"])
+    if "baseVolume" in body:
+        v = float(body["baseVolume"])
+        if not -70 <= v <= STORM_MAX_VOLUME:
+            raise ValueError(f"Die Grundlautstärke muss zwischen -70 und {STORM_MAX_VOLUME:g} dB liegen.")
+        s["baseVolume"] = v
+    for key in ("beqPreset", "basePreset", "beqProfile"):
+        if key in body:
+            s[key] = str(body[key] or "").strip()[:60]
+    if not s["beqProfile"]:
+        raise ValueError("Der Name des BEQ-Profils darf nicht leer sein.")
+    if s["beqPreset"] and s["basePreset"] and s["beqPreset"].casefold() == s["basePreset"].casefold():
+        raise ValueError("Das Preset ohne BEQ muss ein anderes sein als das BEQ-Preset.")
+    if "subCount" in body:
+        n = int(body["subCount"])
+        if not 1 <= n <= 16:
+            raise ValueError("Die Zahl der Subwoofer-Kanäle muss zwischen 1 und 16 liegen.")
+        s["subCount"] = n
+    with state_lock:
+        library["settings"] = s
+        save_library()
+        bump()
+
+
+def api_beq_search(query):
+    if not catalogue:
+        raise ValueError("BEQ ist nicht eingerichtet.")
+    q = (query.get("q") or [""])[0][:120]
+    file_id = (query.get("id") or [""])[0]
+    hint = analysis_view(file_id).get("audioHint", "") if file_id else ""
+    return {"results": catalogue.search(q, hint), "audioHint": hint, "catalogue": catalogue.status}
+
+
+def api_analyse(body):
+    file_id = str(body.get("id") or "")
+    find_demo(file_id)
+    with state_lock:
+        analysis.pop(file_id, None)
+        save_json(ANALYSIS_FILE, analysis)
+        bump()
+    analysis_state["wake"].set()
+
+
+def api_storm_refresh(body):
+    if not STORM_HOST:
+        raise ValueError("Für die StormAudio ist keine Adresse eingerichtet.")
+    storm_refresh()
+
+
+def api_beq_refresh(body):
+    if not catalogue:
+        raise ValueError("BEQ ist nicht eingerichtet.")
+    beq_wake.set()
 
 
 def in_folder(demo, folder):
@@ -713,7 +1165,8 @@ def api_play_all(body):
     folder = str(body.get("folder") or "").strip("/")
     with state_lock:
         queue = [snapshot(d) for d in ordered_demos()
-                 if in_folder(d, folder) and (not category or d["category"] == category)]
+                 if d["section"] == "demo" and in_folder(d, folder)
+                 and (not category or d["category"] == category)]
     if not queue:
         raise ValueError("Hier gibt es noch keine Demos.")
     start_demo(queue[0], queue, 0)
@@ -732,7 +1185,7 @@ def api_folder(body):
     if body.get("path"):
         path = str(body["path"]).rstrip("/")
         if not folder_matches(path):
-            raise ValueError("In diesem Ordner liegen nicht die Dateien aus dem Demo-Ordner.")
+            raise ValueError("In diesem Ordner liegen nicht die Dateien aus dem Medienordner.")
         with state_lock:
             library["zidooFolder"] = path
             save_library()
@@ -745,15 +1198,32 @@ def api_folder(body):
 def public_state():
     with state_lock:
         a = active
+        measured = sum(1 for f in files if analysis.get(f["id"], {}).get("status") == "ok")
+        failed = sum(1 for f in files if analysis.get(f["id"], {}).get("status") == "error")
+        model, calibrated = volume_model()
         return {
+            "name": APP_NAME,
             "zidoo": {"configured": bool(ZIDOO_HOST), "online": status["online"],
                       "model": status["model"], "folder": library["zidooFolder"],
                       "searching": folder_search["running"]},
-            "storm": {"configured": bool(STORM_HOST), "maxVolume": STORM_MAX_VOLUME},
+            "storm": {"configured": bool(STORM_HOST), "maxVolume": STORM_MAX_VOLUME,
+                      "presets": storm_state["presets"], "current": storm_state["current"],
+                      "error": storm_state["error"], "checked": storm_state["checked"],
+                      "last": storm_state["last"], "msoUrl": STORM_MSO_URL},
+            "beq": {"enabled": bool(catalogue),
+                    "status": catalogue.status if catalogue else "",
+                    "loadedAt": catalogue.loaded_at if catalogue else 0},
+            "analysis": {"enabled": ANALYSE_ENABLED, "measured": measured, "failed": failed,
+                         "total": sum(1 for f in files if f["kind"] == "video" or f["section"] == "film"),
+                         "current": analysis_state["current"], "calibration": calibrated,
+                         "reference": None if model is None else round(model, 1)},
+            "settings": dict(settings()),
+            "sections": [{"label": l, "kind": k} for l, _, k in SECTIONS],
             "media": {"ok": media_ok, "label": FOLDER_LABEL},
             "haUrl": HA_URL,
             "playing": status["np"],
             "seek": seek_window(),
+            "preparing": preparing["text"],
             "active": None if not a else {
                 "id": a["demo"]["id"], "phase": a["phase"], "start": a["demo"]["start"],
                 "end": a["demo"]["end"], "index": a["index"], "count": len(a["queue"])},
@@ -772,6 +1242,10 @@ ROUTES = {
     "/api/stop": lambda body: stop_playback(),
     "/api/pause": lambda body: pause_playback(),
     "/api/folder": api_folder,
+    "/api/settings": api_settings,
+    "/api/analyse": api_analyse,
+    "/api/storm/refresh": api_storm_refresh,
+    "/api/beq/refresh": api_beq_refresh,
 }
 
 STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -790,7 +1264,7 @@ SECURITY_HEADERS = {
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "eclipse-demo"
+    server_version = "eclipse-kino"
     sys_version = ""
 
     def log_message(self, *args):
@@ -833,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_api(public_state)
         if url.path == "/api/demos":
             return self.handle_api(ordered_demos)
+        if url.path == "/api/beq/search":
+            return self.handle_api(lambda: api_beq_search(query))
         if url.path == "/api/browse":
             q = lambda k, d="": query.get(k, [d])[0]
             return self.handle_api(lambda: browse(q("path"), q("via", "list"), int(q("type", "0"))))
@@ -862,7 +1338,15 @@ def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
     os.makedirs(DATA, exist_ok=True)
-    for target in (media_loop, engine_loop, folder_loop):
+    if library_migrated:
+        save_library()
+        log(f"Bibliothek auf die ganze Freigabe umgestellt (Präfix {MIGRATE_PREFIX}).")
+    loops = [media_loop, engine_loop, folder_loop]
+    if ANALYSE_ENABLED:
+        loops.append(analysis_loop)
+    if catalogue:
+        loops.append(beq_loop)
+    for target in loops:
         threading.Thread(target=target, daemon=True).start()
     ThreadingHTTPServer.allow_reuse_address = False
     try:
@@ -870,7 +1354,8 @@ def main():
     except OSError:
         sys.exit(f"Port {PORT} ist belegt.")
     server.daemon_threads = True
-    log(f"Eclipse Demo läuft auf Port {PORT}; Demo-Ordner {MEDIA}, Zidoo {ZIDOO_HOST or '-'}")
+    log(f"{APP_NAME} läuft auf Port {PORT}; Medien {MEDIA}, Zidoo {ZIDOO_HOST or '-'}, "
+        f"Storm {STORM_HOST or '-'}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

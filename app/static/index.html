@@ -6,14 +6,14 @@
 <meta name="theme-color" content="#0e0d10">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Eclipse Demo</title>
+<title>Eclipse Kino</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header>
-  <h1>Eclipse Demo</h1>
+  <h1 id="appName">Eclipse Kino</h1>
   <span class="status" id="status" role="status"></span>
   <button id="playAll" class="primary">Alle abspielen</button>
   <button id="editToggle" aria-pressed="false">Bearbeiten</button>
@@ -25,7 +25,10 @@
   <button id="bannerAction" class="primary" hidden></button>
 </div>
 <nav id="crumbs" aria-label="Ordner" hidden></nav>
-<nav id="filters" aria-label="Kategorie"></nav>
+<div class="searchbar" id="searchbar" hidden>
+  <input id="search" type="search" placeholder="Titel suchen" aria-label="Titel suchen" autocomplete="off">
+</div>
+<nav id="filters" aria-label="Auswahl"></nav>
 <main id="grid"></main>
 
 <footer id="bar" hidden>
@@ -46,26 +49,65 @@
 
 <dialog id="demoDialog" aria-labelledby="demoHeading">
   <form method="dialog" id="demoForm">
-    <h2 id="demoHeading">Demo bearbeiten</h2>
+    <h2 id="demoHeading">Bearbeiten</h2>
     <p class="crumb" id="fFile"></p>
     <label>Titel<input id="fTitle" autocomplete="off"></label>
-    <div class="row">
+    <div class="row" id="demoMetaRow">
       <label>Untertitel<input id="fSubtitle" autocomplete="off" placeholder="z. B. Dolby Atmos"></label>
       <label>Kategorie<input id="fCategory" list="categories" autocomplete="off"></label>
       <datalist id="categories"></datalist>
     </div>
-    <div class="row">
+    <div class="row" id="demoTimeRow">
       <label>Start<input id="fStart" inputmode="numeric" autocomplete="off" placeholder="0:00"></label>
       <button type="button" id="startNow">Jetzt</button>
       <label>Ende<input id="fEnd" inputmode="numeric" autocomplete="off" placeholder="bis zum Schluss"></label>
       <button type="button" id="endNow">Jetzt</button>
     </div>
-    <p class="hint">Zeiten als Stunden:Minuten:Sekunden. „Jetzt“ übernimmt die Stelle, die der Zidoo gerade bei dieser Datei zeigt.</p>
-    <label id="volumeRow" hidden>Lautstärke der StormAudio in dB (leer = nicht ändern)<input id="fVolume" inputmode="decimal" autocomplete="off" placeholder="z. B. -25"></label>
+    <p class="hint" id="demoTimeHint">Zeiten als Stunden:Minuten:Sekunden. „Jetzt“ übernimmt die Stelle, die der Zidoo gerade bei dieser Datei zeigt.</p>
+
+    <section id="soundSection">
+      <h3>Ton</h3>
+      <p class="hint" id="fAnalysis"></p>
+      <div class="row wrap">
+        <button type="button" id="analyseAgain">Neu messen</button>
+      </div>
+    </section>
+
+    <section id="volumeRow" hidden>
+      <h3>Lautstärke der StormAudio</h3>
+      <div class="row">
+        <label>In dB, leer = <span id="volumeEmpty">nicht ändern</span><input id="fVolume" inputmode="decimal" autocomplete="off" placeholder="z. B. -25"></label>
+        <button type="button" id="useSuggestion" hidden>Vorschlag übernehmen</button>
+      </div>
+      <p class="hint" id="fSuggestion" hidden></p>
+    </section>
+
+    <section id="presetRow" hidden>
+      <h3>Preset der StormAudio</h3>
+      <label>Beim Start wählen<select id="fPreset"></select></label>
+      <p class="hint">Hat der Titel BEQ-Filter, gilt das BEQ-Preset aus den Einstellungen.</p>
+    </section>
+
+    <section id="beqSection" hidden>
+      <h3>BEQ</h3>
+      <p id="beqCurrent"></p>
+      <div class="row wrap">
+        <button type="button" id="beqNone">Kein BEQ</button>
+        <button type="button" id="beqClear" class="quiet">Noch offen lassen</button>
+      </div>
+      <div class="row">
+        <label>Im BEQ-Katalog suchen (englischer Titel, gern mit Jahr)<input id="beqQuery" type="search" autocomplete="off"></label>
+        <button type="button" id="beqSearch">Suchen</button>
+      </div>
+      <p class="hint" id="beqHint"></p>
+      <ul class="files results" id="beqResults"></ul>
+    </section>
+
     <div class="actions">
       <button type="button" id="demoTry">Anspielen</button>
       <span class="spacer"></span>
       <button type="button" id="demoCancel" class="quiet">Abbrechen</button>
+      <button type="button" id="demoNext" hidden>Sichern, nächster offener</button>
       <button type="submit" class="primary">Sichern</button>
     </div>
   </form>
@@ -75,8 +117,8 @@
   <div class="body">
     <h2 id="settingsHeading">Einstellungen</h2>
     <section>
-      <h3>Demo-Ordner</h3>
-      <p class="hint">Neue Dateien hier ablegen; Unterordner werden zu Kategorien:</p>
+      <h3>Medienordner</h3>
+      <p class="hint">Neue Dateien in diese Freigabe legen; sie erscheinen nach wenigen Sekunden:</p>
       <p class="mono" id="sMedia"></p>
     </section>
     <section>
@@ -89,9 +131,41 @@
         <button type="button" id="folderBrowse">Von Hand wählen</button>
       </div>
     </section>
-    <section>
+    <section id="sStormSection">
       <h3>StormAudio</h3>
       <p class="hint" id="sStorm"></p>
+      <div class="row wrap">
+        <button type="button" id="stormRefresh">Presets neu lesen</button>
+      </div>
+      <label class="check"><input type="checkbox" id="sRemote"> Auch beim Start über die Fernbedienung des Zidoo einstellen</label>
+    </section>
+    <section id="sVolumeSection">
+      <h3>Lautstärke aus der Pegelmessung</h3>
+      <p class="hint" id="sAnalysis"></p>
+      <label class="check"><input type="checkbox" id="sAutoVolume"> Filme ohne eigene Lautstärke automatisch einstellen</label>
+      <div class="row">
+        <label>Lautstärke für einen Film mit durchschnittlichem Dialog (dB)<input id="sBaseVolume" inputmode="decimal" autocomplete="off"></label>
+      </div>
+      <p class="hint" id="sCalibration"></p>
+      <label class="check"><input type="checkbox" id="sDialnorm"> Dialnorm von Dolby-Spuren einrechnen</label>
+    </section>
+    <section id="sBeqSection">
+      <h3>BEQ</h3>
+      <p class="hint" id="sBeq"></p>
+      <div class="row">
+        <label>BEQ-Preset der Storm<select id="sBeqPreset"></select></label>
+      </div>
+      <div class="row">
+        <label>Preset ohne BEQ<select id="sBasePreset"></select></label>
+      </div>
+      <div class="row">
+        <label>Profilname für den Import<input id="sBeqProfile" autocomplete="off"></label>
+        <label>Subwoofer-Kanäle<input id="sSubCount" inputmode="numeric" autocomplete="off"></label>
+      </div>
+      <p class="hint">Vor einem Film mit BEQ schreibt die Startzentrale dessen Filter in dieses Profil der Storm und wählt danach das BEQ-Preset. Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.</p>
+      <div class="row wrap">
+        <button type="button" id="beqRefresh">Katalog jetzt aktualisieren</button>
+      </div>
     </section>
     <div class="actions">
       <button type="button" id="settingsClose" class="primary">Fertig</button>
