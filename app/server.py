@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -33,7 +34,7 @@ UNAS_SUBPATH = os.environ.get("UNAS_SUBPATH", "Demos/Preview").strip("/")
 FOLDER_LABEL = os.environ.get("EDEMO_FOLDER_LABEL", r"\\unas.home.arpa\Cinema\Demos\Preview")
 STORM_HOST = os.environ.get("STORM_HOST", "")
 STORM_MAX_VOLUME = float(os.environ.get("STORM_MAX_VOLUME", "-15"))
-HA_URL = os.environ.get("HA_URL", "https://homeassistant.home.arpa")
+HA_URL = os.environ.get("HA_URL", "https://homeassistant.home.arpa/dashboard-kino/controller")
 LIBRARY_FILE = os.path.join(DATA, "library.json")
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts", ".mts", ".avi", ".webm", ".iso", ".wmv"}
@@ -42,6 +43,10 @@ AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".aac", ".dsf", ".dff", ".ogg", ".
 
 
 class ZidooError(Exception):
+    pass
+
+
+class PlaybackChanged(Exception):
     pass
 
 
@@ -80,8 +85,8 @@ def save_library():
 
 library = load_library()
 state_lock = threading.RLock()
-command_lock = threading.Lock()
-status = {"online": False, "np": None, "model": ""}
+command_lock = threading.RLock()
+status = {"online": False, "np": None, "model": "", "generation": 0, "token": None}
 files = []            # gescannte Dateien: {"id", "kind", "folder"}
 media_ok = True
 active = None         # laufende, von hier gestartete Demo
@@ -224,7 +229,7 @@ def now_playing():
     """Was läuft gerade? None = nichts. Wirft ZidooError, wenn der Zidoo aus ist."""
     v = zidoo_get("ZidooVideoPlay/getPlayStatus")
     if v.get("status") == 804:          # Zidoo wechselt gerade die Datei
-        return status["np"]
+        raise PlaybackChanged("Der Zidoo wechselt gerade den Titel.")
     video = v.get("video")
     if v.get("status") == 200 and isinstance(video, dict):
         return {"kind": "video", "state": "playing" if video.get("status") == 1 else "paused",
@@ -249,10 +254,12 @@ def zidoo_key(key):
 
 def zidoo_seek(kind, ms):
     if kind == "music":
-        zidoo_get(f"ZidooMusicControl/seekTo?time={int(ms)}")
+        res = zidoo_get(f"ZidooMusicControl/seekTo?time={int(ms)}")
     else:
         # "positon" ist kein Tippfehler von uns: so heißt der Parameter beim Zidoo.
-        zidoo_get(f"ZidooVideoPlay/seekTo?positon={int(ms)}")
+        res = zidoo_get(f"ZidooVideoPlay/seekTo?positon={int(ms)}")
+    if res.get("status") != 200:
+        raise ZidooError("Der Zidoo hat den Sprung nicht bestätigt.")
 
 
 def norm(path):
@@ -412,10 +419,85 @@ def start_demo(demo, queue=None, index=0):
 
 def stop_playback():
     global active, generation
-    with state_lock:
-        active = None
-        generation += 1
-    zidoo_key("Key.MediaStop")
+    with command_lock:
+        with state_lock:
+            active = None
+            generation += 1
+        zidoo_key("Key.MediaStop")
+
+
+def pause_playback():
+    with command_lock:
+        zidoo_key("Key.MediaPlay.Pause")
+
+
+def publish_playing(np, online):
+    """Unter state_lock. Ein neuer Titel oder Neustart derselben Demo entwertet alte Gesten."""
+    prev = status["np"]
+    if not np:
+        status["token"] = None
+    elif (not prev or (np["kind"], np["path"]) != (prev["kind"], prev["path"])
+          or status["generation"] != generation):
+        status["token"] = uuid.uuid4().hex
+    if online and not status["online"]:
+        bump()
+    status.update(np=np, online=online, generation=generation)
+
+
+def seek_window():
+    np = status["np"]
+    if not np or not np["path"] or np["duration"] <= 0 or status["generation"] != generation:
+        return None
+    start, end = 0, np["duration"]
+    if active:
+        if active["phase"] != "running" or active.get("playingPath") != np["path"]:
+            return None
+        demo = active["demo"]
+        start = int(demo["start"] * 1000)
+        if demo["end"] is not None:
+            end = min(end, int(float(demo["end"]) * 1000))
+    if start >= end:
+        return None
+    token = status["token"] + (".demo" if active else ".player")
+    return {"token": token, "startMs": start, "endMs": end}
+
+
+def api_seek(body):
+    relative = "offsetMs" in body
+    value = body.get("offsetMs" if relative else "positionMs")
+    if (relative and "positionMs" in body) or type(value) is not int:
+        raise ValueError("Eine Spulposition oder einen Zeitsprung in Millisekunden angeben.")
+    if relative and value not in (-10000, 10000):
+        raise ValueError("Ein Zeitsprung beträgt 10 Sekunden.")
+    with command_lock:
+        # Auch vor dem nächsten Takt kann die Fernbedienung schon einen anderen Titel spielen.
+        with state_lock:
+            previous = seek_window()
+            if not previous or previous["token"] != body.get("token"):
+                raise PlaybackChanged("Die Wiedergabe hat sich geändert. Bitte erneut spulen.")
+        try:
+            np = now_playing()
+        except PlaybackChanged:
+            with state_lock:
+                publish_playing(None, True)
+            raise
+        except ZidooError:
+            with state_lock:
+                publish_playing(None, False)
+            raise
+        with state_lock:
+            publish_playing(np, True)
+            window = seek_window()
+            if not window or window["token"] != body["token"]:
+                raise PlaybackChanged("Die Wiedergabe hat sich geändert. Bitte erneut spulen.")
+            target = np["position"] + value if relative else value
+            target = min(window["endMs"], max(window["startMs"], target))
+        zidoo_seek(np["kind"], target)
+        with state_lock:
+            status["np"] = {**np, "position": target}
+            if active:
+                active["lastPos"], active["lastDur"] = target, np["duration"]
+        return {"positionMs": target}
 
 
 def _advance(a, stop):
@@ -432,13 +514,20 @@ def engine_step():
     global active
     try:
         np, online = now_playing(), True
+    except PlaybackChanged:
+        with state_lock:
+            publish_playing(None, True)
+            if active:
+                # Auch ein dauerhaft gemeldeter Dateiwechsel darf die Leiste nicht blockieren.
+                active["idle"] += 1
+                if active["idle"] >= 60:
+                    active = None
+                    set_notice("Der Zidoo hat den Titelwechsel nicht abgeschlossen.")
+        return None
     except ZidooError:
         np, online = None, False
     with state_lock:
-        was_online = status["online"]
-        status["online"], status["np"] = online, np
-        if online and not was_online:
-            bump()
+        publish_playing(np, online)
         a = active
         if not a:
             return None
@@ -453,7 +542,8 @@ def engine_step():
         demo = a["demo"]
         start_ms = int(float(demo.get("start") or 0) * 1000)
         end_ms = int(float(demo["end"]) * 1000) if demo.get("end") else 0
-        mine = np is not None and same_file(np["path"], demo["path"])
+        mine = np is not None and (np["path"] == a["playingPath"] if "playingPath" in a
+                                   else same_file(np["path"], demo["path"]))
 
         def seek():
             a["seeks"] += 1
@@ -462,6 +552,7 @@ def engine_step():
 
         if a["phase"] == "starting":
             if mine and np["duration"] > 0:
+                a["playingPath"] = np["path"]
                 if start_ms > 0:
                     a["phase"] = "seeking"
                     return seek()
@@ -472,7 +563,11 @@ def engine_step():
             return None
 
         if a["phase"] == "seeking":
-            if mine and np["position"] >= start_ms - 3000:
+            if not mine:
+                if np is not None or now - a["seekAt"] > 5:
+                    active = None
+                return None
+            if np["position"] >= start_ms - 3000:
                 a["phase"] = "running"
             elif now - a["seekAt"] > 3:
                 if a["seeks"] >= 4:
@@ -489,7 +584,7 @@ def engine_step():
                     and now - a["since"] < 40 and a["seeks"] < 4):
                 return seek()
             a["lastPos"], a["lastDur"] = np["position"], np["duration"]
-            if end_ms and np["position"] >= end_ms:
+            if end_ms and np["position"] >= end_ms and np["state"] == "playing":
                 return _advance(a, stop=True)
             return None
         a["idle"] += 1
@@ -521,9 +616,10 @@ def run_action(action):
 def engine_loop():
     while True:
         try:
-            action = engine_step()
-            if action:
-                run_action(action)
+            with command_lock:
+                action = engine_step()
+                if action:
+                    run_action(action)
         except Exception as e:  # der Taktgeber darf nie sterben
             log(f"Fehler im Taktgeber: {e!r}")
         with state_lock:
@@ -624,11 +720,12 @@ def api_play_all(body):
 
 
 def api_next(body):
-    with state_lock:
-        a = active
-    if not a or a["index"] + 1 >= len(a["queue"]):
-        raise ValueError("Es gibt keine nächste Demo.")
-    start_demo(a["queue"][a["index"] + 1], a["queue"], a["index"] + 1)
+    with command_lock:
+        with state_lock:
+            a = active
+        if not a or a["index"] + 1 >= len(a["queue"]):
+            raise ValueError("Es gibt keine nächste Demo.")
+        start_demo(a["queue"][a["index"] + 1], a["queue"], a["index"] + 1)
 
 
 def api_folder(body):
@@ -656,6 +753,7 @@ def public_state():
             "media": {"ok": media_ok, "label": FOLDER_LABEL},
             "haUrl": HA_URL,
             "playing": status["np"],
+            "seek": seek_window(),
             "active": None if not a else {
                 "id": a["demo"]["id"], "phase": a["phase"], "start": a["demo"]["start"],
                 "end": a["demo"]["end"], "index": a["index"], "count": len(a["queue"])},
@@ -670,8 +768,9 @@ ROUTES = {
     "/api/play": api_play,
     "/api/playall": api_play_all,
     "/api/next": api_next,
+    "/api/seek": api_seek,
     "/api/stop": lambda body: stop_playback(),
-    "/api/pause": lambda body: zidoo_key("Key.MediaPlay.Pause"),
+    "/api/pause": lambda body: pause_playback(),
     "/api/folder": api_folder,
 }
 
@@ -714,6 +813,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_api(self, fn):
         try:
             self.send_json(fn())
+        except PlaybackChanged as e:
+            self.send_json({"error": str(e)}, 409)
         except ZidooError as e:
             self.send_json({"error": str(e)}, 502)
         except (ValueError, KeyError, TypeError) as e:

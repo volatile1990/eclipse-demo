@@ -22,6 +22,10 @@ vom Tablet oder Handy: **https://demo.home.arpa** (Heimnetz und VPN).
   „Früher“/„Später“ im Bearbeiten-Modus ändert die Reihenfolge innerhalb eines
   Ordners. Kategorien (Film/Musik oder selbst vergeben) filtern die Dateien des
   geöffneten Ordners.
+- **Im Titel spulen.** Die Zeitleiste antippen oder den Regler zur gewünschten
+  Stelle ziehen und loslassen. Beim Ziehen zeigt die Leiste die Zielzeit an.
+  Mit **−10 s** und **+10 s** springt man zehn Sekunden zurück oder vor.
+  Bei einem Demo-Ausschnitt zählt die Leiste ab dem eingestellten Start.
 - **Fernbedienung hat Vorrang.** Startet jemand am Zidoo etwas anderes, mischt
   sich Eclipse Demo nicht mehr ein.
 - Das Einschalten des Kinos bleibt bei Home Assistant. Ist der Zidoo aus, zeigt

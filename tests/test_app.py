@@ -97,6 +97,14 @@ class EclipseDemoTest(unittest.TestCase):
         self.call("/api/stop", {})
         self.wait(lambda s: s["playing"] is None and s["active"] is None, what="Stopp")
 
+    def remote_open(self, path):
+        self.call("/remote-open?" + urlencode({"path": path}), base=f"http://127.0.0.1:{self.zport}")
+
+    def seek(self, token, **command):
+        code, result, _ = self.call("/api/seek", {"token": token, **command})
+        self.assertEqual(code, 200, result)
+        return result["positionMs"]
+
     # ----------------------------------------------------------- Tests
     def test_01_folder_scan(self):
         demos = self.demos()
@@ -141,8 +149,7 @@ class EclipseDemoTest(unittest.TestCase):
         self.assertEqual(s["active"]["count"], 1)
         self.assertEqual(s["playing"]["path"], FOLDER + "/Musik/Atmos/Tief.flac")
         other = FOLDER + "/02_Zweite_Szene.mp4"
-        self.call("/remote-open?path=" + other.replace(" ", "%20").replace("#", "%23"),
-                  base=f"http://127.0.0.1:{self.zport}")
+        self.remote_open(other)
         self.wait(lambda s: s["active"] is None, what="gibt ab")
         time.sleep(2)
         self.assertEqual(self.state()["playing"]["path"], other)
@@ -215,6 +222,83 @@ class EclipseDemoTest(unittest.TestCase):
         special = children(entry)["100%2F + Grüße"]
         self.assertEqual(special["path"], FOLDER + "/100%2F + Grüße")
         self.assertIn("Details", children(special))
+
+    def test_10_seek_paused_video_within_scene(self):
+        self.addCleanup(self.stop)
+        demo_id = "02_Zweite_Szene.mp4"
+        self.assertEqual(self.call("/api/demos", {"id": demo_id, "start": 30, "end": 70})[0], 200)
+        self.assertEqual(self.call("/api/play", {"id": demo_id})[0], 200)
+        s = self.wait(lambda s: s.get("seek") and s["active"] and s["active"]["phase"] == "running")
+        window = s["seek"]
+        self.assertEqual((window["startMs"], window["endMs"]), (30_000, 70_000))
+        token = window["token"]
+        self.call("/api/pause", {})
+        self.wait(lambda s: s["playing"] and s["playing"]["state"] == "paused")
+
+        self.assertEqual(self.seek(token, positionMs=45_000), 45_000)
+        # Schnelle Aufeinanderfolge vor dem nächsten Statuspoll.
+        self.assertEqual(self.seek(token, offsetMs=10_000), 55_000)
+        self.assertEqual(self.seek(token, offsetMs=10_000), 65_000)
+        self.assertEqual(self.seek(token, offsetMs=-10_000), 55_000)
+        s = self.wait(lambda s: s["playing"] and s["playing"]["position"] == 55_000)
+        self.assertEqual(s["playing"]["state"], "paused")
+        self.assertEqual(self.seek(token, positionMs=32_000), 32_000)
+        self.assertEqual(self.seek(token, offsetMs=-10_000), 30_000)
+        self.assertEqual(self.seek(token, positionMs=100_000), 70_000)
+        time.sleep(1.1)   # auch nach dem Takt der Szenensteuerung muss die Pause bestehen
+        s = self.state()
+        self.assertEqual(s["playing"]["state"], "paused")
+        self.assertEqual(s["playing"]["position"], 70_000)
+        self.assertEqual(self.seek(token, offsetMs=-10_000), 60_000)
+        self.assertEqual(self.seek(token, offsetMs=10_000), 70_000)
+        self.assertEqual(self.call("/api/pause", {})[0], 200)
+        self.wait(lambda s: s["playing"] is None and s["active"] is None, what="Szenenende")
+        self.assertIsNone(self.state()["seek"])
+
+    def test_11_seek_music_started_on_remote(self):
+        self.addCleanup(self.stop)
+        path = FOLDER + "/Musik/Lied.flac"
+        self.remote_open(path)
+        s = self.wait(lambda s: s.get("seek") and s["playing"]["kind"] == "music")
+        self.assertIsNone(s["active"])
+        self.assertEqual((s["seek"]["startMs"], s["seek"]["endMs"]), (0, 120_000))
+        token = s["seek"]["token"]
+        self.call("/api/pause", {})
+        self.wait(lambda s: s["playing"] and s["playing"]["state"] == "paused")
+        self.assertEqual(self.seek(token, positionMs=5_000), 5_000)
+        self.assertEqual(self.seek(token, offsetMs=-10_000), 0)
+        self.assertEqual(self.seek(token, positionMs=140_000), 120_000)
+        self.assertIn({"path": "/ZidooMusicControl/seekTo", "query": {"time": "120000"}}, self.zcalls())
+
+    def test_12_seek_rejects_restarted_or_replaced_title(self):
+        self.addCleanup(self.stop)
+        demo_id = "Musik/Atmos/Tief.flac"
+        self.assertEqual(self.call("/api/play", {"id": demo_id})[0], 200)
+        s = self.wait(lambda s: s.get("seek") and s["active"] and s["active"]["phase"] == "running")
+        old_token = s["seek"]["token"]
+        self.assertEqual(self.call("/api/play", {"id": demo_id})[0], 200)
+        s = self.wait(lambda s: s.get("seek") and s["seek"]["token"] != old_token)
+        token = s["seek"]["token"]
+        before = len(self.zcalls())
+        self.assertEqual(self.call("/api/seek", {"token": old_token, "positionMs": 40_000})[0], 409)
+        for invalid in ({}, {"positionMs": 40_000, "offsetMs": 10_000}, {"positionMs": True}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.call("/api/seek", {"token": token, **invalid})[0], 400)
+        # Fernbedienung übernimmt während einer Touch-Geste. Der Dateiname bleibt gleich.
+        other = FOLDER + "/Anderer Ordner/Tief.flac"
+        self.remote_open(other)
+        self.assertEqual(self.call("/api/seek", {"token": token, "positionMs": 40_000})[0], 409)
+        self.assertFalse(any(c["path"].endswith("/seekTo") for c in self.zcalls()[before:]))
+
+    def test_13_seek_rejects_loading_video(self):
+        self.addCleanup(self.stop)
+        path = FOLDER + "/02_Zweite_Szene.mp4"
+        self.remote_open(path)
+        s = self.wait(lambda s: s.get("seek") and s["playing"]["path"] == path)
+        self.call("/remote-loading", base=f"http://127.0.0.1:{self.zport}")
+        before = len(self.zcalls())
+        self.assertEqual(self.call("/api/seek", {"token": s["seek"]["token"], "offsetMs": 10_000})[0], 409)
+        self.assertFalse(any(c["path"].endswith("/seekTo") for c in self.zcalls()[before:]))
 
 
 if __name__ == "__main__":

@@ -29,13 +29,16 @@
 <main id="grid"></main>
 
 <footer id="bar" hidden>
-  <progress id="barProgress" max="1" value="0" aria-label="Fortschritt"></progress>
+  <input id="barProgress" type="range" min="0" max="1" step="1" value="0"
+         aria-label="Wiedergabeposition" aria-valuetext="0:00" disabled>
   <div class="what">
     <div class="t" id="barTitle"></div>
     <div class="s" id="barTime"></div>
   </div>
   <div class="buttons">
+    <button id="barBack" aria-label="10 Sekunden zurück">−10 s</button>
     <button id="barPause">Pause</button>
+    <button id="barForward" aria-label="10 Sekunden vor">+10 s</button>
     <button id="barNext">Nächste</button>
     <button id="barStop">Stopp</button>
   </div>

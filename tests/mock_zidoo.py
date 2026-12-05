@@ -23,7 +23,7 @@ DURATION = 120_000   # jede Datei dauert 2 Minuten
 SPEED = 10           # Zeitraffer: 10 s Film pro echter Sekunde
 
 lock = threading.Lock()
-player = {"path": None, "pos": 0.0, "playing": False, "t": time.time()}
+player = {"path": None, "pos": 0.0, "playing": False, "switching": False, "t": time.time()}
 calls = []
 
 
@@ -72,20 +72,29 @@ class Handler(BaseHTTPRequestHandler):
         p = url.path
         with lock:
             tick()
+            music = bool(player["path"] and player["path"].endswith(".flac"))
             if p not in ("/ZidooVideoPlay/getPlayStatus", "/ZidooMusicControl/v2/getState", "/calls"):
                 calls.append({"path": p, "query": q})
             out = {"status": 200}
             if p == "/ZidooControlCenter/getModel":
                 out.update(model="Z3000 Pro (Test)")
             elif p == "/ZidooVideoPlay/getPlayStatus":
-                if player["path"]:
+                if player["switching"]:
+                    out = {"status": 804}
+                elif player["path"] and not music:
                     out["video"] = {"status": 1 if player["playing"] else 2,
                                     "title": player["path"].rsplit("/", 1)[-1], "path": player["path"],
                                     "duration": DURATION, "currentPosition": int(player["pos"])}
                 else:
                     out = {"status": 806}
             elif p == "/ZidooMusicControl/v2/getState":
-                out = {"state": 0}
+                if music:
+                    out = {"state": 3 if player["playing"] else 2,
+                           "playingMusic": {"title": player["path"].rsplit("/", 1)[-1],
+                                            "uri": quote(player["path"], safe="")},
+                           "position": int(player["pos"]), "duration": DURATION}
+                else:
+                    out = {"state": 0}
             elif p == "/ZidooFileControl/getDevices":
                 out["devices"] = [{"name": "Intern", "path": "/storage/emulated/0", "type": 1000},
                                   {"name": "SMB", "path": SMB_DEVICE, "type": 1005}]
@@ -100,20 +109,25 @@ class Handler(BaseHTTPRequestHandler):
             elif p == "/ZidooFileControl/openFile":
                 target = local(q.get("path", ""))
                 if target and os.path.isfile(target):
-                    player.update(path=q["path"], pos=0.0, playing=True)
+                    player.update(path=q["path"], pos=0.0, playing=True, switching=False)
                 else:
                     out = {"status": 404}
-            elif p == "/ZidooVideoPlay/seekTo":
-                player["pos"] = float(q["positon"])
+            elif p in ("/ZidooVideoPlay/seekTo", "/ZidooMusicControl/seekTo"):
+                if player["path"] and music == (p == "/ZidooMusicControl/seekTo"):
+                    player["pos"] = float(q["time" if music else "positon"])
+                else:
+                    out = {"status": 806}
             elif p == "/ZidooControlCenter/RemoteControl/sendkey":
                 if q["key"] == "Key.MediaStop":
-                    player["path"] = None
+                    player.update(path=None, switching=False)
                 elif q["key"] == "Key.MediaPlay.Pause":
                     player["playing"] = not player["playing"]
             elif p == "/calls":
                 out = {"calls": list(calls)}
             elif p == "/remote-open":           # Test: jemand startet etwas mit der Fernbedienung
-                player.update(path=q["path"], pos=0.0, playing=True)
+                player.update(path=q["path"], pos=0.0, playing=True, switching=False)
+            elif p == "/remote-loading":
+                player["switching"] = True
         body = json.dumps(out).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

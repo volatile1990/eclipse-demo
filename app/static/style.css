@@ -59,7 +59,7 @@ nav button[aria-pressed="true"] { background: var(--text); border-color: var(--t
 main {
   display: grid; gap: 14px;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-  padding: 14px 20px 150px;
+  padding: 14px 20px calc(16px + var(--player-height, 0px));
 }
 .tile { display: flex; flex-direction: column; background: var(--surface); border: 2px solid transparent; border-radius: var(--radius); overflow: hidden; }
 .tile.active { border-color: var(--accent); }
@@ -86,17 +86,28 @@ main {
 footer {
   position: fixed; left: 0; right: 0; bottom: 0;
   background: var(--surface); border-top: 1px solid var(--line);
-  padding: 12px 20px calc(12px + env(safe-area-inset-bottom));
-  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  padding: 0 max(20px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px;
 }
 footer .what { flex: 1 1 240px; min-width: 0; }
 footer .what .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 footer .what .s { color: var(--muted); font-size: 15px; font-variant-numeric: tabular-nums; }
-footer .buttons { display: flex; gap: 8px; }
-progress { appearance: none; -webkit-appearance: none; width: 100%; height: 6px; border: 0; border-radius: 3px; background: var(--line); flex-basis: 100%; overflow: hidden; }
-progress::-webkit-progress-bar { background: var(--line); }
-progress::-webkit-progress-value { background: var(--accent); }
-progress::-moz-progress-bar { background: var(--accent); }
+footer .buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+#barProgress {
+  --thumb: 20px;
+  --played: 0%;
+  --track: linear-gradient(to right, var(--accent) var(--played), var(--line) var(--played));
+  appearance: none; -webkit-appearance: none; flex: 1 0 100%; height: 44px; min-height: 44px;
+  margin: 0; padding: 0; border: 0; background: transparent; cursor: pointer; touch-action: none;
+}
+#barProgress:disabled { opacity: .45; cursor: default; }
+#barProgress::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: var(--track); }
+#barProgress::-moz-range-track { height: 6px; border-radius: 3px; background: var(--track); }
+#barProgress::-webkit-slider-thumb {
+  -webkit-appearance: none; width: var(--thumb); height: var(--thumb); margin-top: -7px;
+  border: 0; border-radius: 50%; background: var(--accent);
+}
+#barProgress::-moz-range-thumb { width: var(--thumb); height: var(--thumb); border: 0; border-radius: 50%; background: var(--accent); }
 
 dialog {
   width: min(620px, calc(100vw - 24px)); max-height: calc(100vh - 24px);
@@ -126,7 +137,7 @@ input {
 .files li:last-child button { border-bottom: 0; }
 
 #toast {
-  position: fixed; left: 50%; bottom: 120px; transform: translateX(-50%);
+  position: fixed; left: 50%; bottom: calc(12px + var(--player-height, env(safe-area-inset-bottom))); transform: translateX(-50%);
   max-width: min(560px, calc(100vw - 32px)); padding: 14px 18px;
   background: var(--text); color: var(--bg); border-radius: 12px; font-weight: 500;
   z-index: 2147483647;
@@ -136,7 +147,11 @@ input {
 }
 @media (max-width: 520px) {
   header { padding: 14px 14px 8px; }
-  main { padding: 12px 14px 170px; }
+  main { padding-left: 14px; padding-right: 14px; }
+  footer { padding-left: 12px; padding-right: 12px; }
+  footer .what { flex-basis: 100%; }
+  footer .buttons { width: 100%; margin-top: 6px; }
+  footer .buttons button { flex: 1; min-height: 44px; padding: 0 6px; font-size: 15px; }
   nav, .banner { margin-left: 0; margin-right: 0; padding-left: 14px; padding-right: 14px; }
   .banner { margin: 6px 14px 0; }
 }

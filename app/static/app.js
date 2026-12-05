@@ -174,7 +174,7 @@ function renderStatus() {
     bannerText = 'Für den Zidoo ist keine Adresse eingerichtet.';
   } else if (!z.online) {
     bannerText = 'Der Zidoo ist aus. Schalte das Kino in Home Assistant ein.';
-    link = ['Home Assistant öffnen', state.haUrl];
+    link = ['Kino-Controller öffnen', state.haUrl];
   } else if (!z.folder) {
     bannerText = z.searching ? 'Suche den Demo-Ordner auf dem Zidoo …'
       : 'Eclipse Demo hat den Demo-Ordner auf dem Zidoo noch nicht gefunden.';
@@ -194,32 +194,110 @@ function renderStatus() {
   $('playAll').textContent = filter ? filter + ' abspielen' : cur ? 'Ordner abspielen' : 'Alle abspielen';
 }
 
+const progress = $('barProgress');
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty('--player-height', $('bar').offsetHeight + 'px');
+}).observe($('bar'));
+let drag = null, pendingSeek = null;
+let seekQueue = Promise.resolve();
+
+function shownPosition(seek) {
+  if (drag?.token === seek.token) return drag.positionMs;
+  if (pendingSeek?.token === seek.token) return pendingSeek.positionMs;
+  return state.playing.position;
+}
+
 function renderBar() {
   const p = online() ? state.playing : null;
   const a = state ? state.active : null;
+  const seek = state?.seek;
   $('bar').hidden = !p && !a;
   if (!p && !a) return;
   const demo = a && demos.find(d => d.id === a.id);
   let title = demo ? demo.title : (p ? p.title || 'Wiedergabe am Zidoo' : '');
   if (a && a.count > 1) title = (a.index + 1) + ' von ' + a.count + ' · ' + title;
   $('barTitle').textContent = title;
-  let time = 'Startet …', value = 0;
+  let time = 'Startet …', seconds = 0, length = 0;
   if (p && (!a || a.phase === 'running')) {
-    const from = a ? a.start * 1000 : 0;
-    const to = a && a.end ? a.end * 1000 : p.duration;
-    const pos = Math.min(Math.max(p.position - from, 0), Math.max(to - from, 0));
-    time = fmt(pos / 1000) + ' / ' + fmt((to - from) / 1000) + (p.state === 'paused' ? ' · pausiert' : '');
-    value = to > from ? pos / (to - from) : 0;
+    const from = seek ? seek.startMs : (a?.start || 0) * 1000;
+    const to = seek ? seek.endMs : Math.min(p.duration, a?.end ? a.end * 1000 : p.duration);
+    length = Math.max(0, (to - from) / 1000);
+    const position = seek ? shownPosition(seek) : p.position;
+    seconds = Math.max(0, Math.min(length, (position - from) / 1000));
+    time = fmt(seconds) + ' / ' + fmt(length) + (p.state === 'paused' ? ' · pausiert' : '');
   }
   $('barTime').textContent = time;
-  $('barProgress').value = value;
+  progress.max = Math.ceil(length) || 1;
+  progress.value = seconds === length && length > 0 ? progress.max : Math.round(seconds);
+  progress.setAttribute('aria-valuetext', fmt(seconds) + ' von ' + fmt(length));
+  progress.style.setProperty('--played', (length ? seconds / length * 100 : 0) + '%');
+  progress.disabled = $('barBack').disabled = $('barForward').disabled = !seek;
   $('barPause').textContent = p && p.state === 'paused' ? 'Weiter' : 'Pause';
   $('barPause').disabled = !p;
   $('barNext').hidden = !(a && a.index + 1 < a.count);
 }
 
+function sendSeek(seek, command) {
+  const target = command.positionMs ?? (shownPosition(seek) + command.offsetMs);
+  const pending = { token: seek.token, positionMs: Math.max(seek.startMs, Math.min(seek.endMs, target)) };
+  pendingSeek = pending;
+  renderBar();
+  seekQueue = seekQueue.then(async () => {
+    try {
+      if (state?.seek?.token !== seek.token) return;
+      const result = await api('/api/seek', { token: seek.token, ...command });
+      if (state?.seek?.token === seek.token) state.playing.position = result.positionMs;
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      if (pendingSeek === pending) {
+        await poll();
+        if (pendingSeek === pending) pendingSeek = null;
+        renderBar();
+      }
+    }
+  });
+}
+
+// Der native Regler übernimmt Tastatur und Bedienungshilfen. Beim Ziehen
+// bleibt die Vorschau lokal, auch wenn zwischendurch ein Gerätestatus eintrifft.
+function previewPointer(event) {
+  const rect = progress.getBoundingClientRect();
+  const thumb = parseFloat(getComputedStyle(progress).getPropertyValue('--thumb'));
+  const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left - thumb / 2) / (rect.width - thumb)));
+  drag.positionMs = Math.round(drag.startMs + fraction * (drag.endMs - drag.startMs));
+  renderBar();
+}
+progress.onpointerdown = event => {
+  if (!event.isPrimary || event.button !== 0 || !state?.seek) return;
+  event.preventDefault();
+  progress.focus({ preventScroll: true });
+  progress.setPointerCapture(event.pointerId);
+  drag = { ...state.seek, pointerId: event.pointerId };
+  previewPointer(event);
+};
+progress.onpointermove = event => {
+  if (drag?.pointerId === event.pointerId && drag.token === state?.seek?.token) previewPointer(event);
+};
+progress.onpointerup = event => {
+  if (drag?.pointerId !== event.pointerId) return;
+  const gesture = drag;
+  if (gesture.token === state?.seek?.token) previewPointer(event);
+  drag = null;
+  if (gesture.token === state?.seek?.token) sendSeek(state.seek, { positionMs: gesture.positionMs });
+};
+progress.onlostpointercapture = progress.onpointercancel = () => { drag = null; renderBar(); };
+progress.onchange = () => {
+  const seek = state?.seek;
+  if (seek && !drag) sendSeek(seek, { positionMs: Math.min(seek.endMs, seek.startMs + progress.valueAsNumber * 1000) });
+};
+function jump(offsetMs) {
+  if (state?.seek) sendSeek(state.seek, { offsetMs });
+}
+$('barBack').onclick = () => jump(-10000);
+$('barForward').onclick = () => jump(10000);
+
 // ----------------------------------------------------------- Bearbeiten
-async function loadDemos() { demos = await api('/api/demos'); }
 async function move(d, dir) { await api('/api/demos/move', { id: d.id, dir }); await poll(); }
 
 function openDemo(d) {
@@ -321,11 +399,17 @@ $('barNext').onclick = act(() => api('/api/next', {}));
 $('barStop').onclick = act(() => api('/api/stop', {}));
 
 // ---------------------------------------------------------------- Takt
+let pollNumber = 0, appliedPoll = 0;
 async function poll() {
+  const number = ++pollNumber;
   try {
-    state = await api('/api/state');
-    if (state.version !== version) {
-      await loadDemos(); version = state.version;
+    const next = await api('/api/state');
+    const library = next.version !== version ? await api('/api/demos') : null;
+    if (number < appliedPoll) return;
+    appliedPoll = number;
+    state = next;
+    if (library) {
+      demos = library; version = next.version;
       if (cur && !demos.some(d => inFolder(d, cur))) {
         let up = cur;
         while (up && !demos.some(d => inFolder(d, up))) up = up.includes('/') ? up.slice(0, up.lastIndexOf('/')) : '';
@@ -335,6 +419,8 @@ async function poll() {
     if (noticeId !== null && state.notice.id !== noticeId && state.notice.text) toast(state.notice.text);
     noticeId = state.notice.id;
   } catch (e) {
+    if (number < appliedPoll) return;
+    appliedPoll = number;
     state = null;
   }
   render();

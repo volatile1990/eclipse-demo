@@ -21,7 +21,7 @@ services:
       UNAS_SUBPATH: Demos/Preview
       STORM_HOST: ${STORM_HOST:-192.168.1.230}
       STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--15}
-      HA_URL: https://homeassistant.home.arpa
+      HA_URL: https://homeassistant.home.arpa/dashboard-kino/controller
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /srv/eclipse-demo/data:/data
