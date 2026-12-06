@@ -49,7 +49,11 @@ services:
         bind:
           propagation: rslave
     networks:
-      - nexus
+      nexus: {}
+      # Lumas internes Netz: Luma (172.31.218.2) startet Filme über die Kino-API.
+      # Ohne Routing und ohne Standardroute; Kinos Weg nach draußen bleibt nexus.
+      luma:
+        ipv4_address: 172.31.218.3
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
       interval: 30s
@@ -66,3 +70,7 @@ networks:
   nexus:
     external: true
     name: nexus_default
+  # Gehört zu Luma (/srv/luma/compose.kino.yaml) und muss vor Kino bestehen.
+  luma:
+    external: true
+    name: luma-kino

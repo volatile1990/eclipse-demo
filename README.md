@@ -123,6 +123,7 @@ EQ setzen.
 | Teil | Ort |
 | --- | --- |
 | Container `eclipse-demo` (Python-Standardbibliothek und ffmpeg, UID 10050, nur lesend) | `deploy/compose.yaml`, Netz `nexus_default`, kein eigener Port |
+| Zugang für Luma („Abspielen auf → Kino (Zidoo)“) | internes Netz `luma-kino` (gehört zu Luma, ohne Routing): Kino `172.31.218.3:8080`, Luma `172.31.218.2`; Luma nutzt nur `/api/health`, `/api/demos`, `/api/state`, `/api/play`, `/api/stop`, `/api/pause` |
 | Cinema-Freigabe, nur lesend eingehängt | `//unas.home.arpa/Cinema` → `/srv/eclipse-demo/media/cinema` (`deploy/systemd/eclipse-demo-cinema.mount`) |
 | Einstellungen, Messwerte, BEQ-Katalog | `/srv/eclipse-demo/data/` (`library.json`, `analysis.json`, `beq.json`, `beq-names.json`, `beq-auto.json`) |
 | HTTPS über die NEXUS-CA | Caddy `nexus-proxy`, Block aus `deploy/Caddyfile.eclipse-demo-site` |
