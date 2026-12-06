@@ -298,6 +298,28 @@ class KinoTest(unittest.TestCase):
                   and s["storm"]["last"]["title"] == film["title"], 20, "BEQ automatisch geladen")
         self.assertEqual(self.storm_calls()["state"]["preset"], 2)
 
+    def test_10_personal_offset_and_max_volume(self):
+        self.addCleanup(self.stop)
+        self.addCleanup(self.call, "/api/settings", {"volumeOffset": 0, "maxVolume": -15})
+        self.measured()
+        before = self.demos()
+        self.assertEqual(self.call("/api/settings", {"volumeOffset": -5})[0], 200)
+        demos = self.demos()
+        for name in ("Movies/Testfilm.mkv", "Movies/Leiser Film.mkv"):
+            # Der Vorschlag selbst bleibt, beim Start kommt der Ausgleich dazu.
+            self.assertEqual(demos[name]["volumeSuggested"], before[name]["volumeSuggested"])
+            self.assertEqual(demos[name]["volumeEffective"], min(demos[name]["volumeSuggested"] - 5, -15))
+        # Eigene Lautstärken bekommen den Ausgleich genauso (−30 aus der alten Bibliothek).
+        self.assertEqual(demos["Demos/Preview/Szene.mkv"]["volumeEffective"], -35)
+        # Höchste Lautstärke: einstellbar, aber nie über der Grenze des Servers (hier −12).
+        self.assertEqual(self.call("/api/settings", {"maxVolume": -10})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"volumeOffset": 20})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"maxVolume": -21})[0], 200)
+        quiet = self.demos()["Movies/Leiser Film.mkv"]
+        self.assertEqual(quiet["volumeEffective"], -21)
+        self.assertEqual(self.call("/api/play", {"id": quiet["id"]})[0], 200)
+        self.assertEqual(self.storm_calls()["state"]["vol"], -21)
+
     def test_07_play_all_only_demos(self):
         self.addCleanup(self.stop)
         self.assertEqual(self.call("/api/playall", {"folder": "Filme"})[0], 400)

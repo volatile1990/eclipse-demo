@@ -148,11 +148,18 @@ function span(d) {
   return d.start ? 'ab ' + fmt(d.start) : '';
 }
 
+// Lautstärken zeigt die Seite so, wie sie an die Storm gehen: mit persönlichem Ausgleich.
+const volumeOffset = () => (state && state.settings.volumeOffset) || 0;
+
 function volumeText(d) {
-  if (d.volume != null) return dB(d.volume);
-  if (d.section === 'film' && d.volumeSuggested != null && state && state.settings.autoVolume)
-    return '≈ ' + dB(d.volumeSuggested);
-  return '';
+  if (d.volumeEffective == null) return '';
+  return (d.volume == null ? '≈ ' : '') + dB(d.volumeEffective);
+}
+
+// Wäre der Titel ohne die höchste Lautstärke lauter?
+function volumeCapped(d) {
+  const raw = d.volume != null ? d.volume : d.volumeSuggested;
+  return d.volumeEffective != null && raw != null && raw + volumeOffset() > d.volumeEffective + 0.25;
 }
 
 function filmMeta(d) {
@@ -451,14 +458,20 @@ function openDemo(d) {
   $('demoTimeRow').hidden = $('demoTimeHint').hidden = film;
   $('soundSection').hidden = !(film || (d.analysis && d.analysis.status === 'ok'));
   $('fAnalysis').textContent = analysisText(d);
-  $('fVolume').value = d.volume != null ? num(d.volume).replace('−', '-') : '';
+  const off = volumeOffset();
+  $('fVolume').value = d.volume != null ? num(d.volume + off).replace('−', '-') : '';
   $('volumeRow').hidden = !storm;
   const auto = film && state.settings.autoVolume;
-  $('volumeEmpty').textContent = auto && d.volumeSuggested != null ? 'Vorschlag verwenden' : 'nicht ändern';
-  $('fSuggestion').hidden = $('useSuggestion').hidden = !(film && d.volumeSuggested != null);
-  if (film && d.volumeSuggested != null)
-    $('fSuggestion').textContent = 'Vorschlag aus der Pegelmessung: ' + dB(d.volumeSuggested) + '.';
-  $('useSuggestion').onclick = () => { $('fVolume').value = String(d.volumeSuggested); };
+  const suggestion = film && d.volumeSuggested != null;
+  $('volumeEmpty').textContent = auto && suggestion ? 'Vorschlag verwenden' : 'nicht ändern';
+  $('useSuggestion').hidden = !suggestion;
+  const notes = [];
+  if (suggestion) notes.push('Vorschlag aus der Pegelmessung: ' + dB(d.volumeSuggested + off) + '.');
+  if (off) notes.push('Alle Werte mit persönlichem Ausgleich (' + dB(off) + ').');
+  if (volumeCapped(d)) notes.push('Beim Start begrenzt auf ' + dB(state.storm.maxVolume) + '.');
+  $('fSuggestion').textContent = notes.join(' ');
+  $('fSuggestion').hidden = !notes.length;
+  $('useSuggestion').onclick = () => { $('fVolume').value = String(d.volumeSuggested + off); };
   $('presetRow').hidden = !storm;
   presetOptions($('fPreset'), d.preset, 'Nicht ändern');
   $('beqSection').hidden = !(film && beqOn());
@@ -484,11 +497,13 @@ function positionOfThisFile() {
 async function saveDemo() {
   const volume = $('fVolume').value.trim().replace(',', '.').replace('−', '-');
   if (volume && !Number.isFinite(Number(volume))) throw new Error('Lautstärke: bitte eine Zahl in dB angeben, z. B. -25.');
+  if (volume && !(Number(volume) >= -100 && Number(volume) <= 0)) throw new Error('Die Lautstärke muss zwischen −100 und 0 dB liegen.');
   const beq = editBeq === 'auto' || editBeq === 'none' ? editBeq : editBeq.digest;
   await api('/api/demos', {
     id: editId, title: $('fTitle').value, subtitle: $('fSubtitle').value, category: $('fCategory').value,
     start: parseTime($('fStart').value, 'Start') || 0, end: parseTime($('fEnd').value, 'Ende'),
-    volume: volume === '' ? null : Number(volume), preset: $('fPreset').value || null, beq });
+    // Gespeichert wird der Wert ohne Ausgleich: Ändert sich der Ausgleich, wandern alle mit.
+    volume: volume === '' ? null : Number(volume) - volumeOffset(), preset: $('fPreset').value || null, beq });
 }
 
 $('startNow').onclick = act(() => { $('fStart').value = positionOfThisFile(); });
@@ -536,8 +551,13 @@ function startFacts(d) {
       preset = 'unverändert; ist BEQ aktiv, zurück auf ' + (s.basePreset ? '„' + s.basePreset + '“' : 'das vorige Preset');
     facts.push(['Preset', preset]);
     let vol = 'unverändert';
-    if (d.volume != null) vol = dB(Math.min(d.volume, state.storm.maxVolume));
-    else if (s.autoVolume && d.volumeSuggested != null) vol = dB(d.volumeSuggested) + ' (aus der Pegelmessung)';
+    if (d.volumeEffective != null) {
+      const why = [];
+      if (d.volume == null) why.push('aus der Pegelmessung');
+      if (volumeOffset()) why.push('mit Ausgleich ' + dB(volumeOffset()));
+      if (volumeCapped(d)) why.push('begrenzt');
+      vol = dB(d.volumeEffective) + (why.length ? ' (' + why.join(', ') + ')' : '');
+    }
     facts.push(['Lautstärke', vol]);
   }
   if (d.start) facts.push(['Start bei', fmt(d.start)]);
@@ -592,6 +612,15 @@ function fillSettings() {
   $('sAutoVolume').checked = s.autoVolume;
   $('sDialnorm').checked = s.dialnorm;
   if (document.activeElement !== $('sBaseVolume')) $('sBaseVolume').value = num(s.baseVolume).replace('−', '-');
+  if (document.activeElement !== $('sVolumeOffset')) $('sVolumeOffset').value = num(s.volumeOffset || 0).replace('−', '-');
+  if (document.activeElement !== $('sMaxVolume')) $('sMaxVolume').value = num(st.maxVolume).replace('−', '-');
+  const capped = demos.filter(d => d.section === 'film' && volumeCapped(d)).length;
+  $('sOffsetHint').textContent = 'Der Ausgleich kommt auf jede Lautstärke, die die Startzentrale einstellt, '
+    + 'eigene wie aus der Pegelmessung: −5 heißt alles 5 dB leiser. Danach gilt die höchste Lautstärke '
+    + '(einstellbar bis ' + dB(st.hardMax) + ').'
+    + (an.calibration ? '' : ' Ein Film mit durchschnittlichem Dialog läuft damit bei '
+      + dB(Math.min(s.baseVolume + (s.volumeOffset || 0), st.maxVolume)) + '.')
+    + (capped ? ' ' + capped + (capped === 1 ? ' Film stößt' : ' Filme stoßen') + ' an die höchste Lautstärke.' : '');
   $('sAnalysis').textContent = !an.enabled ? 'Die Pegelmessung ist ausgeschaltet.'
     : an.measured + ' von ' + an.total + ' Dateien gemessen' + (an.failed ? ', ' + an.failed + ' nicht messbar' : '')
       + (an.current ? '. Gerade: ' + an.current.split('/').pop() : '') + '. Gemessen wird nur, wenn der Zidoo nichts abspielt.';
@@ -619,7 +648,10 @@ const saveSetting = (key, read) => act(async () => {
 $('sRemote').onchange = saveSetting('applyOnRemote', () => $('sRemote').checked);
 $('sAutoVolume').onchange = saveSetting('autoVolume', () => $('sAutoVolume').checked);
 $('sDialnorm').onchange = saveSetting('dialnorm', () => $('sDialnorm').checked);
-$('sBaseVolume').onchange = saveSetting('baseVolume', () => Number($('sBaseVolume').value.replace(',', '.').replace('−', '-')));
+const dBInput = id => () => Number($(id).value.trim().replace(',', '.').replace('−', '-') || 0);
+$('sBaseVolume').onchange = saveSetting('baseVolume', dBInput('sBaseVolume'));
+$('sVolumeOffset').onchange = saveSetting('volumeOffset', dBInput('sVolumeOffset'));
+$('sMaxVolume').onchange = saveSetting('maxVolume', dBInput('sMaxVolume'));
 $('sBeqPreset').onchange = saveSetting('beqPreset', () => $('sBeqPreset').value);
 $('sBasePreset').onchange = saveSetting('basePreset', () => $('sBasePreset').value);
 $('sBeqProfile').onchange = saveSetting('beqProfile', () => $('sBeqProfile').value);

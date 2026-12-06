@@ -50,8 +50,15 @@ durchschnittlichem Dialog bekommt die Grundlautstärke aus den Einstellungen
 (Vorgabe −17 dB), ein 4 dB leiserer Film 4 dB mehr. Sobald Filme eine von Hand
 eingetragene Lautstärke haben, richten sich die Vorschläge nach diesen. Der
 Vorschlag gilt beim Start, wenn der Film keine eigene Lautstärke hat und
-„automatisch einstellen“ an ist. Nie lauter als `STORM_MAX_VOLUME` (Vorgabe
-−15 dB).
+„automatisch einstellen“ an ist.
+
+Der **persönliche Ausgleich** (Einstellungen → Lautstärke) kommt auf jede
+Lautstärke, die die Startzentrale setzt, eigene wie vorgeschlagene: −5 dB
+heißt alles 5 dB leiser. Die Seite zeigt und nimmt Lautstärken mit Ausgleich;
+gespeichert wird der Wert ohne, sodass bei einer Änderung des Ausgleichs alle
+Titel mitwandern. Danach gilt die **höchste Lautstärke** (Vorgabe −15 dB),
+einstellbar bis zur festen Grenze `STORM_MAX_VOLUME` (Vorgabe −5 dB). Die Seite
+nennt, wie viele Filme an diese Grenze stoßen.
 
 ### BEQ
 

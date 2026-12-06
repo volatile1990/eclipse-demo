@@ -47,7 +47,8 @@ FOLDER_LABEL = os.environ.get("EDEMO_FOLDER_LABEL", r"\\unas.home.arpa\Cinema\De
 MIGRATE_PREFIX = os.environ.get("EDEMO_MIGRATE_PREFIX", "").strip("/")
 STORM_HOST = os.environ.get("STORM_HOST", "")
 STORM_PORT = int(os.environ.get("STORM_PORT", "23"))
-STORM_MAX_VOLUME = float(os.environ.get("STORM_MAX_VOLUME", "-15"))
+# Feste Obergrenze des Servers; darunter gilt die einstellbare „Höchste Lautstärke“.
+STORM_MAX_VOLUME = float(os.environ.get("STORM_MAX_VOLUME", "-5"))
 STORM_WEB_URL = os.environ.get("STORM_WEB_URL") or (f"http://{STORM_HOST}/" if STORM_HOST else "")
 STORM_WEB_PASSWORD = os.environ.get("STORM_WEB_PASSWORD", "")   # Expert-Passwort der Weboberfläche
 BEQ_ENABLED = os.environ.get("BEQ_ENABLED", "1" if STORM_HOST and STORM_WEB_PASSWORD else "0") == "1"
@@ -71,6 +72,8 @@ AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".aac", ".dsf", ".dff", ".ogg", ".
 DEFAULT_SETTINGS = {
     "autoVolume": True,        # Filme ohne eigene Lautstärke bekommen den Messvorschlag
     "baseVolume": -17.0,       # Lautstärke für einen Film mit durchschnittlichem Dialogpegel
+    "volumeOffset": 0.0,       # Persönlicher Ausgleich: kommt auf jede Lautstärke, die die Startzentrale setzt
+    "maxVolume": -15.0,        # Höchste Lautstärke, nach dem Ausgleich (nie über STORM_MAX_VOLUME)
     "applyOnRemote": True,     # Einstellungen auch beim Start über die Fernbedienung setzen
     "beqPreset": "BEQ",        # Storm-Preset, das zum BEQ-Profil gehört
     "beqProfile": "BEQ",       # Storm-Profil, dessen Sub-Bänder die Filter des Films bekommen
@@ -288,7 +291,23 @@ def suggest(file_id, model):
     if lufs is None:
         return None
     value = round((model - lufs) * 2) / 2
-    return max(-70.0, min(STORM_MAX_VOLUME, value))
+    return max(-70.0, min(0.0, value))
+
+
+def max_volume():
+    return min(float(settings().get("maxVolume", STORM_MAX_VOLUME)), STORM_MAX_VOLUME)
+
+
+def effective_volume(demo):
+    """Lautstärke, die beim Start an die Storm geht: eigene oder Vorschlag, plus Ausgleich, begrenzt."""
+    if demo.get("volume") is not None:
+        value = float(demo["volume"])
+    elif demo.get("section") == "film" and settings()["autoVolume"] and demo.get("volumeSuggested") is not None:
+        value = float(demo["volumeSuggested"])
+    else:
+        return None
+    value += float(settings().get("volumeOffset") or 0)
+    return max(-100.0, min(max_volume(), round(value * 2) / 2))
 
 
 def beq_choice(file_id):
@@ -320,7 +339,7 @@ def demo_view(f, model=None):
         entry = catalogue.get(beq_digest)
         beq_info = beq.public(entry) if entry else {"digest": beq_digest, "missing": True,
                                                     "title": m.get("beqTitle") or ""}
-    return {
+    view = {
         "id": f["id"],
         "title": m.get("title") or nice_title(f["id"]),
         "subtitle": m.get("subtitle") or "",
@@ -338,6 +357,8 @@ def demo_view(f, model=None):
         "beqAuto": beq_auto_view(f) if catalogue and f["section"] == "film" else None,
         "analysis": analysis_view(f["id"]),
     }
+    view["volumeEffective"] = effective_volume(view)
+    return view
 
 
 def ordered_demos():
@@ -607,14 +628,6 @@ def storm_refresh():
             bump()
 
 
-def effective_volume(demo):
-    if demo.get("volume") is not None:
-        return float(demo["volume"])
-    if demo.get("section") == "film" and settings()["autoVolume"] and demo.get("volumeSuggested") is not None:
-        return float(demo["volumeSuggested"])
-    return None
-
-
 def set_preparing(text):
     with state_lock:
         preparing["text"] = text
@@ -653,8 +666,6 @@ def apply_storm(demo):
     digest = beq_choice(demo["id"])[0] if demo.get("id") else None
     preset_name = meta.get("preset") or ""
     volume = effective_volume(demo)
-    if volume is not None:
-        volume = min(volume, STORM_MAX_VOLUME)
     with storm_lock:
         try:
             plist, current = storm.presets(STORM_HOST, STORM_PORT)
@@ -1176,7 +1187,8 @@ def api_save_demo(body):
         raise ValueError("Die Startzeit darf nicht negativ sein.")
     if end is not None and end <= start:
         raise ValueError("Das Ende muss nach dem Start liegen.")
-    if volume is not None and not -100 <= volume <= 0:
+    # Gespeichert wird der Wert ohne persönlichen Ausgleich; die Seite rechnet ihn heraus.
+    if volume is not None and not -100 <= volume + float(settings().get("volumeOffset") or 0) <= 0:
         raise ValueError("Die Lautstärke muss zwischen -100 und 0 dB liegen.")
     preset = str(body.get("preset") or "").strip() or None
     digest = body.get("beq")
@@ -1214,9 +1226,19 @@ def api_settings(body):
         s["dialnorm"] = bool(body["dialnorm"])
     if "baseVolume" in body:
         v = float(body["baseVolume"])
-        if not -70 <= v <= STORM_MAX_VOLUME:
-            raise ValueError(f"Die Grundlautstärke muss zwischen -70 und {STORM_MAX_VOLUME:g} dB liegen.")
+        if not -70 <= v <= 0:
+            raise ValueError("Die Grundlautstärke muss zwischen -70 und 0 dB liegen.")
         s["baseVolume"] = v
+    if "volumeOffset" in body:
+        v = round(float(body["volumeOffset"]) * 2) / 2
+        if not -30 <= v <= 10:
+            raise ValueError("Der persönliche Ausgleich muss zwischen -30 und +10 dB liegen.")
+        s["volumeOffset"] = v
+    if "maxVolume" in body:
+        v = round(float(body["maxVolume"]) * 2) / 2
+        if not -70 <= v <= STORM_MAX_VOLUME:
+            raise ValueError(f"Die höchste Lautstärke muss zwischen -70 und {STORM_MAX_VOLUME:g} dB liegen.")
+        s["maxVolume"] = v
     for key in ("beqPreset", "basePreset", "beqProfile"):
         if key in body:
             s[key] = str(body[key] or "").strip()[:60]
@@ -1344,7 +1366,7 @@ def public_state():
             "zidoo": {"configured": bool(ZIDOO_HOST), "online": status["online"],
                       "model": status["model"], "folder": library["zidooFolder"],
                       "searching": folder_search["running"]},
-            "storm": {"configured": bool(STORM_HOST), "maxVolume": STORM_MAX_VOLUME,
+            "storm": {"configured": bool(STORM_HOST), "maxVolume": max_volume(), "hardMax": STORM_MAX_VOLUME,
                       "presets": storm_state["presets"], "current": storm_state["current"],
                       "error": storm_state["error"], "checked": storm_state["checked"],
                       "last": storm_state["last"]},

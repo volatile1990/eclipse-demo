@@ -25,7 +25,8 @@ services:
       UNAS_SHARE: Cinema
       UNAS_SUBPATH: ""
       STORM_HOST: ${STORM_HOST:-192.168.1.163}
-      STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--15}
+      # Feste Obergrenze; darunter stellt man die höchste Lautstärke in den Einstellungen ein.
+      STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--5}
       # BEQ-Filter gehen über die Weboberfläche (Expert Setup) in die Sub-Bänder
       # des festen Profils „BEQ“. BEQ ist an, sobald STORM_WEB_PASSWORD gesetzt ist.
       STORM_WEB_URL: http://${STORM_HOST:-192.168.1.163}/

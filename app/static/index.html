@@ -140,6 +140,12 @@
       <label class="check"><input type="checkbox" id="sRemote"> Auch beim Start über die Fernbedienung des Zidoo einstellen</label>
     </section>
     <section id="sVolumeSection">
+      <h3>Lautstärke</h3>
+      <div class="row">
+        <label>Persönlicher Ausgleich (dB)<input id="sVolumeOffset" inputmode="decimal" autocomplete="off" placeholder="0"></label>
+        <label>Höchste Lautstärke (dB)<input id="sMaxVolume" inputmode="decimal" autocomplete="off"></label>
+      </div>
+      <p class="hint" id="sOffsetHint"></p>
       <h3>Lautstärke aus der Pegelmessung</h3>
       <p class="hint" id="sAnalysis"></p>
       <label class="check"><input type="checkbox" id="sAutoVolume"> Filme ohne eigene Lautstärke automatisch einstellen</label>
