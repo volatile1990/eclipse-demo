@@ -26,6 +26,9 @@ services:
       UNAS_SUBPATH: ""
       STORM_HOST: ${STORM_HOST:-192.168.1.163}
       STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--15}
+      # BEQ ist aus: Der MSO-Import der Storm legt bei jedem Import ein neues
+      # Profil an (BEQ-1, BEQ-2, ...) und kann kein bestehendes Profil füllen.
+      BEQ_ENABLED: "0"
       # BEQ-Filter gehen wie bei ezBEQ an den MSO-Import der Storm (nur http).
       STORM_MSO_URL: http://${STORM_HOST:-192.168.1.163}/mso.php
       # Nur falls die Weboberfläche der Storm ein Passwort verlangt (über .env setzen).

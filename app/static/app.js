@@ -64,7 +64,7 @@ const beqOn = () => !!(state && state.beq.enabled);
 const FILM_FILTERS = [['Mit BEQ', d => d.beq && d.beq !== 'none'], ['BEQ offen', d => !d.beq],
                       ['Ohne Messung', d => d.analysis.status !== 'ok']];
 function categories() {
-  if (filmContext()) return beqOn() ? FILM_FILTERS.map(f => f[0]) : [];
+  if (filmContext()) return FILM_FILTERS.filter(f => beqOn() || !f[0].includes('BEQ')).map(f => f[0]);
   return [...new Set(here().map(d => d.category))];
 }
 function matchesFilter(d) {
@@ -159,7 +159,7 @@ function filmMeta(d) {
   const bits = [];
   if (beqOn()) {
     if (d.beq && d.beq !== 'none') bits.push(el('span', { class: 'badge' + (d.beq.missing ? ' warn' : '') }, 'BEQ'));
-    else if (!d.beq) bits.push(el('span', { class: 'quietbadge' }, 'BEQ offen'));
+    else if (!d.beq && beqOn()) bits.push(el('span', { class: 'quietbadge' }, 'BEQ offen'));
   }
   if (d.preset) bits.push(el('span', {}, d.preset));
   const v = volumeText(d);

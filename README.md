@@ -55,6 +55,14 @@ Vorschlag gilt beim Start, wenn der Film keine eigene Lautstärke hat und
 
 ### BEQ
 
+**Zurzeit abgeschaltet (`BEQ_ENABLED=0`).** Der MSO-Import der Storm
+(`mso-parser.py`, Stand Dezember 2026) kopiert bei jedem Import das Profil mit
+dem übergebenen Namen in ein neues Profil (`BEQ-1`, `BEQ-2`, …) und ersetzt dort
+die Parametrik-Bänder der Subs; ein bestehendes Profil füllt er nicht, und die
+Steuerschnittstelle kann Profile weder löschen noch deren EQ setzen. Jeder
+Film würde also ein Profil hinterlassen. Der folgende Ablauf gilt erst wieder,
+wenn es einen Weg gibt, ein festes Profil zu füllen.
+
 BEQ gleicht den Tiefbass aus, den viele Filmabmischungen unterhalb von etwa
 30 Hz absenken, mit wenigen Filtern (meist Low-Shelf), die nur für diesen
 Film gelten. Die Startzentrale lädt den Katalog von beqcatalogue einmal am Tag
