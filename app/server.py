@@ -7,8 +7,8 @@ die Dateien direkt von derselben Freigabe; dieser Dienst sagt ihm nur, welche
 Datei er öffnen soll, springt zur Startzeit und hält am Ende an.
 
 Vor dem Start stellt er die StormAudio ein: Lautstärke (von Hand oder aus der
-Pegelmessung), Preset und auf Wunsch BEQ-Filter aus dem BEQ-Katalog, die per
-MSO-Import in ein eigenes Storm-Profil geschrieben werden.
+Pegelmessung), Preset und auf Wunsch BEQ-Filter aus dem BEQ-Katalog, die über
+die Weboberfläche der Storm in die Sub-Bänder eines festen BEQ-Profils kommen.
 
 Nur Python-Standardbibliothek (plus ffmpeg für die Pegelmessung).
 Konfiguration über Umgebungsvariablen (README).
@@ -47,11 +47,9 @@ MIGRATE_PREFIX = os.environ.get("EDEMO_MIGRATE_PREFIX", "").strip("/")
 STORM_HOST = os.environ.get("STORM_HOST", "")
 STORM_PORT = int(os.environ.get("STORM_PORT", "23"))
 STORM_MAX_VOLUME = float(os.environ.get("STORM_MAX_VOLUME", "-15"))
-STORM_MSO_URL = os.environ.get("STORM_MSO_URL") or (f"http://{STORM_HOST}/mso.php" if STORM_HOST else "")
-STORM_WEB_USER = os.environ.get("STORM_WEB_USER", "")
-STORM_WEB_PASSWORD = os.environ.get("STORM_WEB_PASSWORD", "")
-STORM_SUB_COUNT = int(os.environ.get("STORM_SUB_COUNT", "1"))
-BEQ_ENABLED = os.environ.get("BEQ_ENABLED", "1" if STORM_HOST else "0") == "1"
+STORM_WEB_URL = os.environ.get("STORM_WEB_URL") or (f"http://{STORM_HOST}/" if STORM_HOST else "")
+STORM_WEB_PASSWORD = os.environ.get("STORM_WEB_PASSWORD", "")   # Expert-Passwort der Weboberfläche
+BEQ_ENABLED = os.environ.get("BEQ_ENABLED", "1" if STORM_HOST and STORM_WEB_PASSWORD else "0") == "1"
 BEQ_CATALOGUE_URL = os.environ.get("BEQ_CATALOGUE_URL",
                                    "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/docs/")
 ANALYSE_ENABLED = os.environ.get("EDEMO_ANALYSE", "1") == "1"
@@ -60,6 +58,7 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 HA_URL = os.environ.get("HA_URL", "https://homeassistant.home.arpa/dashboard-kino/controller")
 LIBRARY_FILE = os.path.join(DATA, "library.json")
 ANALYSIS_FILE = os.path.join(DATA, "analysis.json")
+BEQ_WRITTEN_FILE = os.path.join(DATA, "beq-written.json")   # was zuletzt in den Sub-Bändern stand
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts", ".mts", ".avi", ".webm", ".iso", ".wmv"}
 AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".aac", ".dsf", ".dff", ".ogg", ".opus",
@@ -69,9 +68,8 @@ DEFAULT_SETTINGS = {
     "baseVolume": -17.0,       # Lautstärke für einen Film mit durchschnittlichem Dialogpegel
     "applyOnRemote": True,     # Einstellungen auch beim Start über die Fernbedienung setzen
     "beqPreset": "BEQ",        # Storm-Preset, das zum BEQ-Profil gehört
-    "beqProfile": "BEQ",       # Profilname, unter dem der MSO-Import die Filter ablegt
+    "beqProfile": "BEQ",       # Storm-Profil, dessen Sub-Bänder die Filter des Films bekommen
     "basePreset": "",          # Preset ohne BEQ; leer = das zuletzt benutzte
-    "subCount": STORM_SUB_COUNT,
     "dialnorm": True,          # Dialnorm von Dolby-Spuren in den Pegel einrechnen
 }
 
@@ -593,6 +591,25 @@ def set_preparing(text):
         preparing["text"] = text
 
 
+def write_beq_bands(s, bands):
+    """Schreibt die Bänder ins BEQ-Profil und merkt sich, was danach in der Storm steht."""
+    try:
+        with open(BEQ_WRITTEN_FILE, encoding="utf-8") as f:
+            written = json.load(f)
+    except (OSError, ValueError):
+        written = {}
+    key = s["beqProfile"]
+    mine = written.get(key) or {}
+    try:
+        storm.write_beq(STORM_WEB_URL, STORM_WEB_PASSWORD, s["beqProfile"], s["beqPreset"], bands, mine)
+    finally:
+        written[key] = mine
+        tmp = BEQ_WRITTEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(written, f)
+        os.replace(tmp, BEQ_WRITTEN_FILE)
+
+
 def apply_storm(demo):
     """Stellt die Storm für einen Titel ein: BEQ oder Preset, dann Lautstärke.
 
@@ -630,14 +647,24 @@ def apply_storm(demo):
                 set_notice(f"In der Storm gibt es kein Preset „{s['beqPreset']}“. BEQ nicht geladen.")
                 entry = None
             if entry:
-                if current == beq_id and base_id is not None:
-                    # Der Import übernimmt den aktuellen Zustand der Storm; der soll ohne BEQ sein.
-                    storm.apply(STORM_HOST, STORM_PORT, preset_id=base_id)
-                set_preparing("BEQ-Filter werden in die Storm geladen …")
-                storm.mso_import(STORM_MSO_URL, storm.mso_payload(entry, s["beqProfile"], s["subCount"]),
-                                 STORM_WEB_USER, STORM_WEB_PASSWORD)
-                target, beq_title = beq_id, entry["title"]
-            elif preset_name:
+                try:
+                    bands = storm.eq_bands(entry)
+                    if current == beq_id:
+                        # Ein aktives Profil schreibt die Startzentrale nicht; erst weg vom BEQ-Preset.
+                        if base_id is None:
+                            raise storm.StormError("Das BEQ-Preset ist aktiv und es ist kein Preset ohne BEQ "
+                                                   "gewählt; BEQ nicht geladen.")
+                        current = storm.apply(STORM_HOST, STORM_PORT, preset_id=base_id)
+                    set_preparing("BEQ-Filter werden in die Storm geladen …")
+                    write_beq_bands(s, bands)
+                    target, beq_title = beq_id, entry["title"]
+                except storm.StormError as e:
+                    # Das BEQ-Profil kann noch die Filter eines anderen Films enthalten: nicht wählen.
+                    set_notice(f"„{demo['title']}“ ohne BEQ gestartet: {e}")
+                    entry = None
+            if entry:
+                pass    # Ziel ist das BEQ-Preset (oben gesetzt)
+            elif preset_name and preset_name.casefold() != (s["beqPreset"] or "").casefold():
                 target = ids.get(preset_name.casefold())
                 if target is None:
                     set_notice(f"In der Storm gibt es kein Preset „{preset_name}“ mehr.")
@@ -1091,11 +1118,7 @@ def api_settings(body):
         raise ValueError("Der Name des BEQ-Profils darf nicht leer sein.")
     if s["beqPreset"] and s["basePreset"] and s["beqPreset"].casefold() == s["basePreset"].casefold():
         raise ValueError("Das Preset ohne BEQ muss ein anderes sein als das BEQ-Preset.")
-    if "subCount" in body:
-        n = int(body["subCount"])
-        if not 1 <= n <= 16:
-            raise ValueError("Die Zahl der Subwoofer-Kanäle muss zwischen 1 und 16 liegen.")
-        s["subCount"] = n
+    s.pop("subCount", None)
     with state_lock:
         library["settings"] = s
         save_library()
@@ -1209,7 +1232,7 @@ def public_state():
             "storm": {"configured": bool(STORM_HOST), "maxVolume": STORM_MAX_VOLUME,
                       "presets": storm_state["presets"], "current": storm_state["current"],
                       "error": storm_state["error"], "checked": storm_state["checked"],
-                      "last": storm_state["last"], "msoUrl": STORM_MSO_URL},
+                      "last": storm_state["last"]},
             "beq": {"enabled": bool(catalogue),
                     "status": catalogue.status if catalogue else "",
                     "loadedAt": catalogue.loaded_at if catalogue else 0},

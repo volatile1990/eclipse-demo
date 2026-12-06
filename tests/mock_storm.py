@@ -1,18 +1,39 @@
-"""Simulierte StormAudio für die Tests: TCP-API, MSO-Import und ein kleiner BEQ-Katalog.
+"""Simulierte StormAudio für die Tests: TCP-API, Weboberfläche (EQ-Bänder) und ein kleiner BEQ-Katalog.
 
 Aufruf: python mock_storm.py <tcp-port> <http-port>
 """
 import json
+import re
 import socket
 import sys
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 TCP_PORT, HTTP_PORT = int(sys.argv[1]), int(sys.argv[2])
 PRESETS = {1: "Film", 2: "BEQ", 3: "Musik"}
 state = {"preset": 1, "vol": -30.0}
 lock = threading.Lock()
-calls = []   # {"tcp": "..."} oder {"mso": {...}}
+calls = []   # {"tcp": "..."} oder {"web": "...", ...}
+
+# Weboberfläche wie Firmware 4.7r3p1: Profile ("EqList") gehören zu Presets ("PresetList",
+# Feld "eq"); je Profil und Kanal 20 EQ-Bänder; ein gemeinsamer Bearbeitungspuffer.
+PASSWORD = "geheim"
+PRESET_PROFILE = {1: 583, 2: 588, 3: 590}
+PROFILES = {583: "Pure v4", 588: "BEQ", 590: "Musik"}
+CHANNELS = {1: "Left Front", 4: "Main Sub / LFE channel", 5: "Main Sub / LFE channel 2"}
+EQS = {}
+_next = [1000]
+for _pid in PROFILES:
+    for _ch in CHANNELS:
+        EQS[(_pid, _ch)] = []
+        for _n in range(20):
+            _next[0] += 1
+            EQS[(_pid, _ch)].append({"id": _next[0], "type": 0, "frequency": 1000, "gain": 960, "q": 0.25,
+                                     "bypass": 0, "filternumber": _n, "channel": _ch, "zone_id": 2,
+                                     "zone_profiles_id": _pid})
+web = {"sessions": set(), "buffer": None, "shared_profile": False}
 
 CATALOGUE = [
     {"title": "Testfilm", "year": "2020", "audioTypes": ["Atmos"], "content_type": "film", "author": "aron7awol",
@@ -102,10 +123,55 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def logged_in(self):
+        m = re.search(r"PHPSESSID=(\w+)", self.headers.get("Cookie") or "")
+        return bool(m and m.group(1) in web["sessions"])
+
+    def g_state(self):
+        presets = {1: "Film", 2: "BEQ", 3: "Musik"}
+        active = PRESET_PROFILE[state["preset"]]
+        plist = [{"id": i, "name": n, "eq": PRESET_PROFILE[i]} for i, n in presets.items()]
+        if web["shared_profile"]:
+            plist[2]["eq"] = 588
+        return {"Preset": state["preset"], "ActiveProfile": active,
+                "EqList": [{"id": i, "name": n, "zone_id": 2, "active": int(i == active)} for i, n in PROFILES.items()],
+                "PresetList": plist}
+
     def do_GET(self):
+        url = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path == "/index.php":
+            return self.reply(200, b"<html>StormAudio</html>", "text/html")
+        if url.path == "/login.php":
+            return self.reply(200, b'<form action="./login.php" method="post"><input type="password" name="password">'
+                                   b'<input type="submit" name="connexion"></form>', "text/html")
+        if url.path in ("/main-speakers.php", "/equalizer.php"):
+            if not self.logged_in():
+                return self.reply(302, b"", "text/html", {"Location": "/login.php"})
+            with lock:
+                if url.path == "/main-speakers.php":
+                    body = "<script>\n    g_state = " + json.dumps(self.g_state()) + ";\n</script>"
+                    return self.reply(200, body.encode(), "text/html")
+                pid, ch = int(q["profile"]), int(q["canal"])
+                if ch:
+                    web["buffer"] = [dict(r) for r in EQS[(pid, ch)]]
+                opts = "".join(f'<option value="{c}">{c} :: {n}</option>' for c, n in CHANNELS.items())
+                return self.reply(200, f"<select>{opts}</select>".encode(), "text/html")
         if self.path == "/calls":
             with lock:
-                return self.reply(200, json.dumps({"calls": calls, "state": state}).encode())
+                return self.reply(200, json.dumps({"calls": calls, "state": state,
+                                                   "eqs": {f"{k[0]}/{k[1]}": v for k, v in EQS.items()}}).encode())
+        if url.path == "/share-profile":
+            web["shared_profile"] = q.get("on") == "1"
+            return self.reply(200, b"{}")
+        if url.path == "/hand-edit":     # jemand ändert ein Band im BEQ-Profil von Hand
+            with lock:
+                EQS[(588, 4)][19].update(type=23, frequency=80, gain=930)
+            return self.reply(200, b"{}")
+        if url.path == "/hand-reset":
+            with lock:
+                EQS[(588, 4)][19].update(type=0, frequency=1000, gain=960)
+            return self.reply(200, b"{}")
         if self.path == "/beq/version.txt":
             return self.reply(200, b"v1\n", "text/plain")
         if self.path == "/beq/database.json":
@@ -113,14 +179,37 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, b"{}")
 
     def do_POST(self):
-        if self.path == "/redirect/mso.php":     # wie die Storm: http → https
-            return self.reply(301, b"", "text/plain", {"Location": "/mso.php"})
-        if self.path != "/mso.php":
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+        if self.path == "/login.php":
+            if form.get("password") == PASSWORD and "connexion" in form:
+                sid = uuid.uuid4().hex
+                web["sessions"].add(sid)
+                return self.reply(302, b"", "text/html", {"Location": "/index.php",
+                                                         "Set-Cookie": f"PHPSESSID={sid}; path=/"})
+            return self.reply(200, b'<input type="password" name="password">', "text/html")
+        if self.path != "/scripts/ajaxMYSQL.php":
             return self.reply(404, b"{}")
-        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         with lock:
-            calls.append({"mso": json.loads(raw)})
-        self.reply(200, json.dumps({"ok": False, "parser": {"stdout": "Modifications have been committed"}}).encode())
+            if form.get("submit") == "getAllEQsTmpPerChannel":
+                return self.reply(200, json.dumps(web["buffer"] or []).encode())
+            if form.get("submit") == "saveEqsTmp" and form.get("temp") == "0":
+                rows = {}
+                for k, v in form.items():
+                    m = re.match(r"data\[(\d+)\]\[(\w+)\]$", k)
+                    if m:
+                        rows.setdefault(int(m.group(1)), {})[m.group(2)] = v
+                for r in rows.values():
+                    pid, ch = int(r["zone_profiles_id"]), int(r["channel"])
+                    for row in EQS[(pid, ch)]:
+                        if row["id"] == int(r["id"]):
+                            row.update(type=int(r["type"]), frequency=int(round(float(r["frequency"]))),
+                                       gain=int(r["gain"]), q=round(round(float(r["q"]) / 0.05) * 0.05, 2),
+                                       bypass=int(r["bypass"]))
+                for pid, ch in sorted({(int(r["zone_profiles_id"]), int(r["channel"])) for r in rows.values()}):
+                    calls.append({"web": "saveEqsTmp", "profile": pid, "channel": ch})
+                return self.reply(200, b"0")
+        return self.reply(200, b"0")
 
 
 threading.Thread(target=tcp_server, daemon=True).start()

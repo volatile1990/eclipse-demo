@@ -26,17 +26,15 @@ services:
       UNAS_SUBPATH: ""
       STORM_HOST: ${STORM_HOST:-192.168.1.163}
       STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--15}
-      # BEQ ist aus: Der MSO-Import der Storm legt bei jedem Import ein neues
-      # Profil an (BEQ-1, BEQ-2, ...) und kann kein bestehendes Profil füllen.
-      BEQ_ENABLED: "0"
-      # BEQ-Filter gehen wie bei ezBEQ an den MSO-Import der Storm (nur http).
-      STORM_MSO_URL: http://${STORM_HOST:-192.168.1.163}/mso.php
-      # Nur falls die Weboberfläche der Storm ein Passwort verlangt (über .env setzen).
-      STORM_WEB_USER: ${STORM_WEB_USER:-}
-      STORM_WEB_PASSWORD: ${STORM_WEB_PASSWORD:-}
-      # Voreinstellung der Subwoofer-Kanäle im MSO-Import; in den Einstellungen änderbar.
-      STORM_SUB_COUNT: ${STORM_SUB_COUNT:-1}
+      # BEQ-Filter gehen über die Weboberfläche (Expert Setup) in die Sub-Bänder
+      # des festen Profils „BEQ“. BEQ ist an, sobald STORM_WEB_PASSWORD gesetzt ist.
+      STORM_WEB_URL: http://${STORM_HOST:-192.168.1.163}/
       HA_URL: https://homeassistant.home.arpa/dashboard-kino/controller
+    # Geheimnisse außerhalb des Releases: STORM_WEB_PASSWORD=<Expert-Passwort der Storm>
+    # (Datei root:root, 0600). Fehlt sie, läuft alles außer BEQ.
+    env_file:
+      - path: /srv/eclipse-demo/secrets.env
+        required: false
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /srv/eclipse-demo/data:/data

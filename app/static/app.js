@@ -546,7 +546,6 @@ function fillSettings() {
     if (document.activeElement !== $('sBeqPreset')) presetOptions($('sBeqPreset'), s.beqPreset, 'Kein BEQ-Preset');
     if (document.activeElement !== $('sBasePreset')) presetOptions($('sBasePreset'), s.basePreset, 'Das zuletzt benutzte');
     if (document.activeElement !== $('sBeqProfile')) $('sBeqProfile').value = s.beqProfile;
-    if (document.activeElement !== $('sSubCount')) $('sSubCount').value = s.subCount;
   }
 }
 const saveSetting = (key, read) => act(async () => {
@@ -560,7 +559,6 @@ $('sBaseVolume').onchange = saveSetting('baseVolume', () => Number($('sBaseVolum
 $('sBeqPreset').onchange = saveSetting('beqPreset', () => $('sBeqPreset').value);
 $('sBasePreset').onchange = saveSetting('basePreset', () => $('sBasePreset').value);
 $('sBeqProfile').onchange = saveSetting('beqProfile', () => $('sBeqProfile').value);
-$('sSubCount').onchange = saveSetting('subCount', () => Number($('sSubCount').value));
 $('stormRefresh').onclick = act(async () => {
   $('stormRefresh').disabled = true;
   try { await api('/api/storm/refresh', {}); } finally { $('stormRefresh').disabled = false; await poll(); fillSettings(); }

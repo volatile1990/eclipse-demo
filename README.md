@@ -55,14 +55,6 @@ Vorschlag gilt beim Start, wenn der Film keine eigene Lautstärke hat und
 
 ### BEQ
 
-**Zurzeit abgeschaltet (`BEQ_ENABLED=0`).** Der MSO-Import der Storm
-(`mso-parser.py`, Stand Dezember 2026) kopiert bei jedem Import das Profil mit
-dem übergebenen Namen in ein neues Profil (`BEQ-1`, `BEQ-2`, …) und ersetzt dort
-die Parametrik-Bänder der Subs; ein bestehendes Profil füllt er nicht, und die
-Steuerschnittstelle kann Profile weder löschen noch deren EQ setzen. Jeder
-Film würde also ein Profil hinterlassen. Der folgende Ablauf gilt erst wieder,
-wenn es einen Weg gibt, ein festes Profil zu füllen.
-
 BEQ gleicht den Tiefbass aus, den viele Filmabmischungen unterhalb von etwa
 30 Hz absenken, mit wenigen Filtern (meist Low-Shelf), die nur für diesen
 Film gelten. Die Startzentrale lädt den Katalog von beqcatalogue einmal am Tag
@@ -73,24 +65,41 @@ Ablauf beim Start eines Films mit BEQ:
 
 1. Ist gerade das BEQ-Preset aktiv, wechselt die Storm kurz auf das Preset
    ohne BEQ.
-2. Die Filter des Films gehen über den MSO-Import der Storm (`/mso.php`, wie
-   bei ezBEQ) in das Profil mit dem eingestellten Namen.
+2. Die Filter des Films gehen über die Weboberfläche der Storm (Expert Setup →
+   Equalizer) in die 20 Parametrik-Bänder der Sub-Kanäle des Profils **BEQ**;
+   übrige Bänder werden ausgeschaltet. Dirac/ART (eigene Tabelle der Storm)
+   und alle anderen Profile bleiben unberührt. Jedes Band wird nach dem
+   Speichern zurückgelesen.
 3. Die Storm wählt das BEQ-Preset, danach die Lautstärke.
 
 Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.
 
-**Einmalig an der Storm einrichten** (Weboberfläche `http://192.168.1.163`):
+Schutz: Die Startzentrale schreibt nur, wenn das Profil genau einmal existiert,
+ausschließlich vom BEQ-Preset benutzt wird und nicht aktiv ist, und nur, wenn
+die Sub-Bänder leer sind oder genau dem entsprechen, was sie zuletzt selbst
+geschrieben hat (`/srv/eclipse-demo/data/beq-written.json`). Hat jemand die
+Bänder von Hand geändert, startet der Film ohne BEQ mit einem Hinweis. Filter
+mit mehr als ±18 dB (Grenze der Storm) lehnt sie pro Film ab.
 
-1. Ein Preset **BEQ** anlegen, z. B. als Kopie des üblichen Film-Presets.
-2. In diesem Preset ein MSO-Profil mit dem Namen **BEQ** für die
-   Subwoofer-Ausgänge verwenden. Der Name steht in der Startzentrale unter
-   Einstellungen → BEQ → „Profilname für den Import“.
-3. In der Startzentrale unter Einstellungen → BEQ das **BEQ-Preset** und das
-   **Preset ohne BEQ** wählen und die Zahl der **Subwoofer-Kanäle** setzen,
-   die der MSO-Import füllen soll.
+Warum nicht der MSO-Import (`/mso.php`, wie bei ezBEQ)? Er kopiert bei jedem
+Import das Profil in ein neues (`BEQ-1`, `BEQ-2`, …); ein festes Profil füllt
+er nicht, und die Steuerschnittstelle kann Profile weder löschen noch deren
+EQ setzen.
+
+**Einmalig einrichten:**
+
+1. Storm (Weboberfläche `http://192.168.1.163`): Preset **BEQ** mit eigenem
+   Profil **BEQ** anlegen, als Kopie des üblichen Film-Presets (hier „Pure“).
+   Die Sub-Bänder des Profils BEQ leer lassen.
+2. Heimserver: das Expert-Passwort der Storm in
+   `/srv/eclipse-demo/secrets.env` eintragen (root:root, 0600):
+   `STORM_WEB_PASSWORD=…`, dann den Container neu starten. Ohne diese Datei
+   läuft alles außer BEQ.
+3. Startzentrale → Einstellungen → BEQ: **BEQ-Preset**, **Preset ohne BEQ**
+   und das **BEQ-Profil** wählen.
 4. Prüfen: einen Film mit BEQ starten und in der Weboberfläche nachsehen, ob
-   das Profil die Filter des Films enthält und die eigene Raumkorrektur
-   (Dirac) unverändert ist.
+   die Sub-Kanäle des Profils BEQ die Filter des Films enthalten und Dirac
+   unverändert ist.
 
 ## Aufbau auf dem Heimserver
 
@@ -104,7 +113,7 @@ Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.
 | Releases | `/opt/eclipse-demo/releases/<commit>`, `current` zeigt auf das aktive |
 
 Geräte: Zidoo `192.168.1.56:9529`, StormAudio `192.168.1.163` (Steuerung
-über TCP-Port 23, BEQ über `http://192.168.1.163/mso.php`). Für den
+über TCP-Port 23, BEQ über die Weboberfläche `http://192.168.1.163/`). Für den
 BEQ-Katalog braucht der Container Zugriff auf `raw.githubusercontent.com`.
 
 ### Umstellung von Eclipse Demo
@@ -144,6 +153,6 @@ python -m unittest discover -s tests -v
 ```
 
 Die Tests starten den Dienst gegen einen simulierten Zidoo (`tests/mock_zidoo.py`)
-und eine simulierte StormAudio samt MSO-Import und BEQ-Katalog
+und eine simulierte StormAudio samt Weboberfläche (Equalizer) und BEQ-Katalog
 (`tests/mock_storm.py`); `tests/test_kino.py` erzeugt dazu Testfilme mit ffmpeg.
 Lokal starten: `EDEMO_DATA=./data EDEMO_MEDIA=<ordner> ZIDOO_HOST=<ip> python app/server.py`.

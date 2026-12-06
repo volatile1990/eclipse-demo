@@ -159,10 +159,9 @@
         <label>Preset ohne BEQ<select id="sBasePreset"></select></label>
       </div>
       <div class="row">
-        <label>Profilname für den Import<input id="sBeqProfile" autocomplete="off"></label>
-        <label>Subwoofer-Kanäle<input id="sSubCount" inputmode="numeric" autocomplete="off"></label>
+        <label>BEQ-Profil der Storm (nur vom BEQ-Preset benutzt)<input id="sBeqProfile" autocomplete="off"></label>
       </div>
-      <p class="hint">Vor einem Film mit BEQ schreibt die Startzentrale dessen Filter in dieses Profil der Storm und wählt danach das BEQ-Preset. Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.</p>
+      <p class="hint">Vor einem Film mit BEQ schreibt die Startzentrale dessen Filter in die Sub-Bänder dieses Profils (Dirac/ART bleiben unberührt) und wählt danach das BEQ-Preset. Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ. Andere Profile werden nie verändert.</p>
       <div class="row wrap">
         <button type="button" id="beqRefresh">Katalog jetzt aktualisieren</button>
       </div>

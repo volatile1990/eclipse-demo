@@ -67,7 +67,7 @@ class KinoTest(unittest.TestCase):
                    EDEMO_SECTIONS="Filme=Movies:film;Demos=Demos/Preview:demo", UNAS_SUBPATH="",
                    EDEMO_MIGRATE_PREFIX="Demos/Preview",
                    STORM_HOST="127.0.0.1", STORM_PORT=str(cls.tport), STORM_MAX_VOLUME="-12",
-                   STORM_MSO_URL=f"http://127.0.0.1:{cls.hport}/redirect/mso.php",
+                   STORM_WEB_URL=f"http://127.0.0.1:{cls.hport}/", STORM_WEB_PASSWORD="geheim",
                    BEQ_CATALOGUE_URL=f"http://127.0.0.1:{cls.hport}/beq/")
         cls.procs = [
             subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "mock_zidoo.py"), str(cls.zport),
@@ -177,16 +177,20 @@ class KinoTest(unittest.TestCase):
         self.addCleanup(self.stop)
         self.measured()
         self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
-        self.assertEqual(self.call("/api/settings", {"subCount": 2})[0], 200)
         self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
         before = len(self.storm_calls()["calls"])
         self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
-        calls = self.storm_calls()["calls"][before:]
-        mso = [c["mso"] for c in calls if "mso" in c]
-        self.assertEqual(len(mso), 1, calls)
-        self.assertEqual(mso[0]["global"]["profile_name"], "BEQ")
-        self.assertEqual(len(mso[0]["Sub"]), 2)
-        self.assertEqual(mso[0]["Sub"][0]["eq"][0], {"ftype": "Low Shelf", "f": 22.0, "g": 5.0, "q": 0.9})
+        storm_now = self.storm_calls()
+        calls = storm_now["calls"][before:]
+        # Beide Sub-Kanäle des Profils „BEQ“ (588) bekommen die Filter, sonst nichts.
+        self.assertEqual(sorted((c["profile"], c["channel"]) for c in calls if "web" in c), [(588, 4), (588, 5)])
+        for ch in (4, 5):
+            bands = storm_now["eqs"][f"588/{ch}"]
+            self.assertEqual([(b["type"], b["frequency"], b["gain"], b["q"]) for b in bands[:2]],
+                             [(21, 22, 1010, 0.9), (23, 60, 945, 1.0)])
+            self.assertTrue(all(b["type"] == 0 for b in bands[2:]))
+        self.assertTrue(all(b["type"] == 0 for k, v in storm_now["eqs"].items() if not k.startswith("588/4")
+                            and not k.startswith("588/5") for b in v))
         tcp = [c["tcp"] for c in calls if "tcp" in c and c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
         self.assertIn("ssp.preset.[2]", tcp)                      # BEQ-Preset gewählt
         self.assertTrue(tcp[-1].startswith("ssp.vol.["), tcp)     # Lautstärke zuletzt
@@ -198,7 +202,7 @@ class KinoTest(unittest.TestCase):
         before = len(self.storm_calls()["calls"])
         self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)
         calls = self.storm_calls()["calls"][before:]
-        self.assertFalse(any("mso" in c for c in calls))
+        self.assertFalse(any("web" in c for c in calls))
         self.assertEqual(self.storm_calls()["state"]["preset"], 1)
 
     def test_05_remote_start_applies_settings(self):
@@ -209,9 +213,9 @@ class KinoTest(unittest.TestCase):
         before = len(self.storm_calls()["calls"])
         self.remote_open("Movies/Testfilm.mkv")
         end = time.time() + 15
-        while time.time() < end and not any("mso" in c for c in self.storm_calls()["calls"][before:]):
+        while time.time() < end and not any("web" in c for c in self.storm_calls()["calls"][before:]):
             time.sleep(0.3)
-        self.assertTrue(any("mso" in c for c in self.storm_calls()["calls"][before:]), "kein BEQ-Import")
+        self.assertTrue(any("web" in c for c in self.storm_calls()["calls"][before:]), "kein BEQ geschrieben")
         self.wait(lambda s: s["storm"]["last"] and s["storm"]["last"]["beq"] == "Testfilm", 10, "Storm gesetzt")
         self.assertEqual(self.storm_calls()["state"]["preset"], 2)
         # Unbekannter Titel (Serie) über die Fernbedienung: zurück vom BEQ-Preset.
@@ -223,7 +227,7 @@ class KinoTest(unittest.TestCase):
         # Derselbe Titel läuft weiter: nichts wird erneut gesetzt.
         def changes():
             return [c for c in self.storm_calls()["calls"]
-                    if "mso" in c or c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
+                    if "web" in c or c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
         count = len(changes())
         time.sleep(4)
         self.assertEqual(len(changes()), count)
@@ -236,9 +240,36 @@ class KinoTest(unittest.TestCase):
         self.assertEqual([p["name"] for p in self.state()["storm"]["presets"]], ["Film", "BEQ", "Musik"])
         self.assertEqual(self.call("/api/settings", {"basePreset": "BEQ"})[0], 400)
         self.assertEqual(self.call("/api/settings", {"baseVolume": 3})[0], 400)
-        self.assertEqual(self.call("/api/settings", {"subCount": 0})[0], 400)
         self.assertEqual(self.call("/api/settings", {"basePreset": "Film"})[0], 200)
         self.assertEqual(self.state()["settings"]["basePreset"], "Film")
+
+    def test_08_beq_safety_checks(self):
+        self.addCleanup(self.stop)
+        hp = f"http://127.0.0.1:{self.hport}"
+        self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
+
+        def start_expect_refusal(text):
+            self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)   # weg vom BEQ
+            before = len(self.storm_calls()["calls"])
+            self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
+            calls = self.storm_calls()["calls"][before:]
+            self.assertFalse(any("web" in c for c in calls), calls)                 # nichts geschrieben
+            self.assertNotEqual(self.storm_calls()["state"]["preset"], 2)           # BEQ-Preset nicht gewählt
+            self.assertIn(text, self.state()["notice"]["text"])
+
+        # Ein zweites Preset benutzt das BEQ-Profil: nichts schreiben.
+        self.call("/share-profile?on=1", base=hp)
+        try:
+            start_expect_refusal("gehört nicht allein")
+        finally:
+            self.call("/share-profile?on=0", base=hp)
+        # Jemand hat im BEQ-Profil von Hand ein Band gesetzt: nicht überschreiben.
+        self.call("/hand-edit", base=hp)
+        try:
+            start_expect_refusal("außerhalb der Startzentrale")
+        finally:
+            self.call("/hand-reset", base=hp)
 
     def test_07_play_all_only_demos(self):
         self.addCleanup(self.stop)

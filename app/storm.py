@@ -1,26 +1,23 @@
-"""StormAudio: Lautstärke und Presets über die TCP-API, BEQ-Filter über den MSO-Import.
+"""StormAudio: Lautstärke und Presets über die TCP-API, BEQ-Filter über die Weboberfläche.
 
 TCP-API (Port 23, StormAudio "ISP TCP/IP API protocol"): Befehle sind Textzeilen,
 z. B. ``ssp.vol.[-20.0]``. Beim Verbinden schickt die Storm zuerst alle aktuellen
 Werte; Antworten kommen im Format der Lesebefehle zurück.
 
-MSO-Import (Weboberfläche, ab Firmware 4.7r2): ein JSON-POST auf ``/mso.php``.
-Aufbau wie bei ezBEQ (github.com/3ll3d00d/ezbeq, ezbeq/stormaudio.py): ``global``
-mit Profilname und BEQ-Angaben, ``Sub`` mit einer EQ-Liste je Subwoofer-Kanal.
+Den MSO-Import (``/mso.php``, wie ezBEQ) nutzt die Startzentrale nicht: Er kopiert
+bei jedem Aufruf das Profil in ein neues („BEQ-1“, „BEQ-2“, …), und die TCP-API
+kann Profile nicht löschen. Stattdessen schreibt sie die Sub-Bänder eines festen
+Profils so, wie es der EQ-Editor der Weboberfläche tut (siehe unten).
 """
-import base64
 import json
 import re
 import socket
-import ssl
 import time
+from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
-from urllib.request import HTTPRedirectHandler, Request, build_opener, HTTPSHandler
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
-FILTER_TYPES = {"PeakingEQ": "Bell", "LowShelf": "Low Shelf", "HighShelf": "High Shelf"}
-MAX_FILTERS = 20
-IMPORT_OK = re.compile(r"\bmodifications?\s+(?:have\s+been\s+)?(?:committed|commitees|commitées)\b", re.I)
 PRESET_LINE = re.compile(r'^ssp\.preset\.list\.\["((?:[^"\\]|\\.)*)",\s*(-?\d+)')
 PRESET_NOW = re.compile(r"^ssp\.preset\.\[(-?\d+)\]")
 PROCSTATE = re.compile(r"^ssp\.procstate\.\[(\d+)\]")
@@ -139,76 +136,151 @@ def apply(host, port, preset_id=None, volume=None):
         return current
 
 
-# ------------------------------------------------------------------ MSO-Import
+# ------------------------------------------------------- BEQ über die Weboberfläche
+#
+# Die Storm speichert pro Profil und Kanal 20 Parametrik-Bänder (Tabelle "eqs").
+# Die Weboberfläche (Expert Setup) liest sie mit ``getAllEQsTmpPerChannel`` und
+# schreibt sie mit ``saveEqsTmp`` (temp=0) zeilenweise über ihre ID zurück. So
+# füllt die Startzentrale die Sub-Bänder eines festen Profils, ohne ein neues
+# Profil anzulegen; Dirac/ART liegen in eigenen Tabellen und bleiben unberührt.
+# Werte in der Datenbank (Firmware 4.7r3p1, dbVersion 31): Gain = 960 + 10 × dB,
+# Frequenz in ganzen Hz, Q in 0,05-Schritten; Typ 0 = aus.
 
-def mso_payload(entry, profile_name, sub_count):
-    eq = []
+EQ_TYPES = {"LowShelf": 21, "HighShelf": 22, "PeakingEQ": 23}
+EQ_OFF = {"type": 0, "frequency": 1000, "gain": 960, "q": 0.25, "bypass": 0}
+MAX_GAIN_DB = 18.0
+G_STATE = re.compile(r"^\s*g_state\s*=\s*(\{.*\});?\s*$", re.M)
+CHANNEL_OPTION = re.compile(r'<option value="(\d+)"[^>]*>\s*\d+\s*::\s*([^<]+?)\s*</option>')
+
+
+def eq_bands(entry):
+    """Wandelt die Filter eines Katalogeintrags in Bänder der Storm um."""
+    bands = []
     for idx, f in enumerate(entry["filters"]):
-        ftype = FILTER_TYPES.get(f.get("type"))
-        if not ftype:
+        kind = EQ_TYPES.get(f.get("type"))
+        if not kind:
             raise StormError(f"BEQ-Filter {idx + 1} hat einen Typ, den die Storm nicht kennt ({f.get('type')}).")
-        item = {"ftype": ftype, "f": float(f["freq"]), "g": float(f["gain"]), "q": float(f["q"])}
-        if not (1 <= item["f"] <= 20000 and -96 <= item["g"] <= 48 and 0.05 <= item["q"] <= 32):
-            raise StormError(f"BEQ-Filter {idx + 1} liegt außerhalb des Bereichs der Storm.")
-        eq.append(item)
-    if len(eq) > MAX_FILTERS:
-        raise StormError(f"Die Storm nimmt höchstens {MAX_FILTERS} Filter.")
-    return {
-        "global": {
-            "profile_name": profile_name,
-            "beq_title": entry["title"],
-            "beq_year": entry.get("year"),
-            "beq_audioTypes": entry.get("audioTypes") or [],
-            "beq_author": entry.get("author"),
-            "beq_digest": entry["digest"],
-            "beq_mv": entry.get("mv") or 0.0,
-            "beq_catalogue_url": entry.get("url") or "",
-            "beq_ratio": {"default": {"gain": 1.0, "q": 1.0}, "byType": {}},
-        },
-        "Sub": [{"eq": list(eq)} for _ in range(int(sub_count))],
-    }
+        freq, gain, q = float(f["freq"]), float(f["gain"]), float(f["q"])
+        if not (1 <= freq <= 20000 and abs(gain) <= MAX_GAIN_DB and 0.05 <= q <= 32):
+            raise StormError(f"BEQ-Filter {idx + 1} liegt außerhalb des Bereichs der Storm "
+                             f"({freq:g} Hz, {gain:+g} dB, Q {q:g}).")
+        bands.append({"type": kind, "frequency": int(round(freq)), "gain": 960 + int(round(gain * 10)),
+                      "q": round(round(q / 0.05) * 0.05, 2), "bypass": 0})
+    return bands
 
 
-class _KeepPost(HTTPRedirectHandler):
-    """Die Storm leitet http:// auf https:// um; der POST muss dabei POST bleiben."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if req.get_method() != "POST":
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-        new = Request(urljoin(req.full_url, newurl), data=req.data, method="POST",
-                      headers={k: v for k, v in req.header_items() if k.lower() != "host"})
-        return new
+def _band(row):
+    return (int(row["type"]), int(row["frequency"]), int(row["gain"]), round(float(row["q"]), 2), int(row["bypass"]))
 
 
-def mso_import(url, payload, user="", password="", timeout=30.0):
-    """Schickt die Filter an die Storm. Wirft StormError mit verständlichem Text."""
-    # Die Storm hat ein selbstsigniertes Zertifikat; im Heimnetz wird es nicht geprüft.
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    opener = build_opener(_KeepPost(), HTTPSHandler(context=ctx))
-    headers = {"Content-Type": "application/json"}
-    if user:
-        headers["Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
-    req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    try:
-        with opener.open(req, timeout=timeout) as r:
-            raw = r.read()
-    except HTTPError as e:
-        if e.code in (401, 403):
-            raise StormError(f"Die Storm hat den BEQ-Import abgelehnt (HTTP {e.code}). "
-                             "Braucht die Weboberfläche ein Passwort?")
-        raise StormError(f"Die Storm hat den BEQ-Import mit HTTP {e.code} beantwortet.")
-    except (URLError, OSError) as e:
-        raise StormError(f"Die Weboberfläche der Storm ist nicht erreichbar ({e}).")
-    try:
-        body = json.loads(raw.decode("utf-8", "replace"))
-    except ValueError:
-        raise StormError("Die Storm hat auf den BEQ-Import keine verständliche Antwort gegeben.")
-    if body.get("ok") is True:
-        return
-    stdout = str((body.get("parser") or {}).get("stdout", ""))
-    if IMPORT_OK.search(stdout):
-        return
-    detail = (body.get("error") or body.get("message") or stdout or "").strip()[:200]
-    raise StormError("Die Storm hat die BEQ-Filter nicht übernommen" + (f": {detail}" if detail else "."))
+class WebUI:
+    """Angemeldete Sitzung an der Weboberfläche der Storm (Expert Setup)."""
+
+    def __init__(self, base_url, password, timeout=20.0):
+        self.base = base_url.rstrip("/") + "/"
+        self.timeout = timeout
+        self.opener = build_opener(HTTPCookieProcessor(CookieJar()))
+        if not password:
+            raise StormError("Für BEQ fehlt das Expert-Passwort der Storm (STORM_WEB_PASSWORD).")
+        self._open("login.php")
+        page, url = self._open("login.php", {"password": password, "connexion": "Login"})
+        page, url = self._open("main-speakers.php")
+        if "login.php" in url or 'name="password"' in page:
+            raise StormError("Die Storm hat das Expert-Passwort nicht angenommen.")
+        self.main_page = page
+
+    def _open(self, path, form=None):
+        data = None if form is None else urlencode(form).encode()
+        req = Request(self.base + path, data=data, headers={
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"} if data else {})
+        try:
+            with self.opener.open(req, timeout=self.timeout) as r:
+                return r.read().decode("utf-8", "replace"), r.geturl()
+        except HTTPError as e:
+            raise StormError(f"Die Weboberfläche der Storm antwortet mit HTTP {e.code} ({path}).")
+        except (URLError, OSError) as e:
+            raise StormError(f"Die Weboberfläche der Storm ist nicht erreichbar ({e}).")
+
+    def state(self):
+        m = G_STATE.search(self.main_page)
+        if not m:
+            raise StormError("Die Weboberfläche der Storm liefert keine Profilliste (Firmware geändert?).")
+        try:
+            return json.loads(m.group(1))
+        except ValueError:
+            raise StormError("Die Profilliste der Storm ist nicht lesbar (Firmware geändert?).")
+
+    def sub_channels(self, zone, profile):
+        page, _ = self._open(f"equalizer.php?canal=0&zone={zone}&profile={profile}")
+        return [int(v) for v, name in CHANNEL_OPTION.findall(page) if "sub" in name.lower()]
+
+    def bands(self, zone, profile, channel):
+        # Die Seite lädt die gespeicherten Bänder des Kanals in den Bearbeitungspuffer.
+        self._open(f"equalizer.php?canal={channel}&zone={zone}&profile={profile}")
+        raw, _ = self._open("scripts/ajaxMYSQL.php", {"submit": "getAllEQsTmpPerChannel", "canalEQ": channel})
+        try:
+            rows = json.loads(raw)
+        except ValueError:
+            raise StormError("Die Storm liefert die EQ-Bänder nicht lesbar (Firmware geändert?).")
+        rows = sorted(rows, key=lambda r: int(r["filternumber"]))
+        if not rows or any(int(r["zone_profiles_id"]) != profile or int(r["channel"]) != channel for r in rows):
+            raise StormError("Die Storm hat für das BEQ-Profil unerwartete EQ-Bänder geliefert; nichts geändert.")
+        return rows
+
+    def save(self, rows):
+        form = [("submit", "saveEqsTmp"), ("temp", "0")]
+        for r in rows:
+            for key in ("id", "type", "frequency", "gain", "q", "bypass", "filternumber", "channel",
+                        "zone_id", "zone_profiles_id"):
+                form.append((f"data[{r['filternumber']}][{key}]", str(r[key])))
+        self._open("scripts/ajaxMYSQL.php", form)
+
+
+def write_beq(base_url, password, profile_name, preset_name, bands, written=None):
+    """Schreibt `bands` in die Sub-Kanäle des Profils `profile_name`.
+
+    Sicherungen: Das Profil muss genau einmal existieren, darf nur vom BEQ-Preset
+    benutzt werden und gerade nicht aktiv sein. Stehen in seinen Sub-Bändern Werte,
+    die weder leer sind noch von der Startzentrale stammen (`written`), bricht die
+    Funktion ab, statt Handarbeit zu überschreiben. Gibt die geschriebenen Bänder je
+    Kanal zurück (für `written` beim nächsten Mal).
+    """
+    ui = WebUI(base_url, password)
+    st = ui.state()
+    profiles = [p for p in st.get("EqList") or [] if p.get("name") == profile_name]
+    if len(profiles) != 1:
+        raise StormError(f"In der Storm gibt es {'kein' if not profiles else 'mehr als ein'} Profil „{profile_name}“.")
+    prof = profiles[0]
+    pid, zone = int(prof["id"]), int(prof.get("zone_id") or 2)
+    users = sorted({p.get("name") for p in st.get("PresetList") or [] if int(p.get("eq") or 0) == pid})
+    if users != [preset_name]:
+        raise StormError(f"Das Profil „{profile_name}“ gehört nicht allein zum Preset „{preset_name}“ "
+                         f"(benutzt von: {', '.join(users) or 'keinem Preset'}); BEQ nicht geladen.")
+    if int(prof.get("active") or 0) or int(st.get("ActiveProfile") or 0) == pid:
+        raise StormError(f"Das Profil „{profile_name}“ ist gerade aktiv; BEQ nicht geladen.")
+    channels = ui.sub_channels(zone, pid)
+    if not channels:
+        raise StormError(f"Im Profil „{profile_name}“ gibt es keine Subwoofer-Kanäle.")
+    if written is None:
+        written = {}
+    plan = {}
+    for ch in channels:
+        rows = ui.bands(zone, pid, ch)
+        if len(rows) < len(bands):
+            raise StormError(f"Das Profil „{profile_name}“ hat nur {len(rows)} EQ-Bänder für Kanal {ch}.")
+        new = [dict(r, **(bands[i] if i < len(bands) else EQ_OFF)) for i, r in enumerate(rows)]
+        now = [_band(r) for r in rows]
+        mine = [tuple(b) for b in written.get(str(ch), [])]
+        if any(b[0] != 0 for b in now) and now != mine and now != [_band(r) for r in new]:
+            raise StormError(f"Die Sub-Bänder im Profil „{profile_name}“ wurden außerhalb der Startzentrale "
+                             "geändert; BEQ nicht geladen, damit nichts überschrieben wird.")
+        plan[ch] = new
+    for ch, new in plan.items():
+        ui.save(new)
+        check = [_band(r) for r in ui.bands(zone, pid, ch)]
+        # Was in der Storm steht, gilt als von der Startzentrale geschrieben, auch wenn ein
+        # späterer Kanal scheitert; `written` wird deshalb sofort fortgeschrieben.
+        written[str(ch)] = [list(b) for b in check]
+        if check != [_band(r) for r in new]:
+            raise StormError(f"Die Storm hat die BEQ-Bänder für Kanal {ch} nicht wie geschrieben gespeichert.")
+    return written
