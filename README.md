@@ -58,8 +58,25 @@ Vorschlag gilt beim Start, wenn der Film keine eigene Lautstärke hat und
 BEQ gleicht den Tiefbass aus, den viele Filmabmischungen unterhalb von etwa
 30 Hz absenken, mit wenigen Filtern (meist Low-Shelf), die nur für diesen
 Film gelten. Die Startzentrale lädt den Katalog von beqcatalogue einmal am Tag
-(nur Filme) und schlägt pro Film passende Einträge vor. Zugeordnet wird im
-Bearbeiten-Dialog; „Kein BEQ“ merkt sich, dass es keinen gibt.
+(nur Filme) und ordnet jedem Film automatisch einen Eintrag zu, neuen Filmen
+sobald sie im Ordner liegen, allen erneut, wenn der Katalog sich ändert
+(`app/beqmatch.py`, Ergebnis in `beq-auto.json`):
+
+- Titel aus dem Dateinamen (auch Szene-Namen wie `Dune.Part.Two.2024.German…`)
+  und dem Titel im Container; deutsche Titel und Aliasse der Katalogfilme kommen
+  aus Wikidata (`beq-names.json`). Abgefragt werden dort nur die TMDB-Nummern
+  des Katalogs, keine Dateinamen.
+- Folgennummern müssen passen („Iron Man“ ≠ „Iron Man 2“), die Laufzeit muss
+  zum Film passen (trennt Remakes wie Dune 1984/2021; Langfassungen bekommen
+  einen Extended-Eintrag, wenn es einen gibt).
+- Unter den Einträgen des Films gewinnt der für die abgespielte Tonspur, dann
+  der für eine andere Tonspur der Datei (meist die englische), dann der neueste.
+  Einträge mit mehr als ±18 dB scheiden aus.
+- Ist ein Treffer nicht eindeutig, bleibt der Film ohne BEQ; der Grund steht im
+  Bearbeiten-Dialog.
+
+Im Bearbeiten-Dialog lässt sich die Zuordnung überstimmen (anderer Eintrag
+oder „Kein BEQ“); „Automatisch“ gibt sie wieder frei.
 
 Ablauf beim Start eines Films mit BEQ:
 
@@ -107,14 +124,15 @@ EQ setzen.
 | --- | --- |
 | Container `eclipse-demo` (Python-Standardbibliothek und ffmpeg, UID 10050, nur lesend) | `deploy/compose.yaml`, Netz `nexus_default`, kein eigener Port |
 | Cinema-Freigabe, nur lesend eingehängt | `//unas.home.arpa/Cinema` → `/srv/eclipse-demo/media/cinema` (`deploy/systemd/eclipse-demo-cinema.mount`) |
-| Einstellungen, Messwerte, BEQ-Katalog | `/srv/eclipse-demo/data/` (`library.json`, `analysis.json`, `beq.json`) |
+| Einstellungen, Messwerte, BEQ-Katalog | `/srv/eclipse-demo/data/` (`library.json`, `analysis.json`, `beq.json`, `beq-names.json`, `beq-auto.json`) |
 | HTTPS über die NEXUS-CA | Caddy `nexus-proxy`, Block aus `deploy/Caddyfile.eclipse-demo-site` |
 | DNS | `kino.home.arpa` → `192.168.1.175` (UniFi, `deploy/configure_dns.py`); `demo.home.arpa` bleibt für die Weiterleitung |
 | Releases | `/opt/eclipse-demo/releases/<commit>`, `current` zeigt auf das aktive |
 
 Geräte: Zidoo `192.168.1.56:9529`, StormAudio `192.168.1.163` (Steuerung
 über TCP-Port 23, BEQ über die Weboberfläche `http://192.168.1.163/`). Für den
-BEQ-Katalog braucht der Container Zugriff auf `raw.githubusercontent.com`.
+BEQ-Katalog braucht der Container Zugriff auf `raw.githubusercontent.com`, für
+die deutschen Titel auf `query.wikidata.org` (`BEQ_NAMES_URL`, leer = aus).
 
 ### Umstellung von Eclipse Demo
 

@@ -188,6 +188,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(302, b"", "text/html", {"Location": "/index.php",
                                                          "Set-Cookie": f"PHPSESSID={sid}; path=/"})
             return self.reply(200, b'<input type="password" name="password">', "text/html")
+        if self.path == "/sparql":          # Wikidata: deutsche Titel zu TMDB-Nummern
+            asked = re.findall(r'"(\d+)"', form.get("query", ""))
+            with lock:
+                calls.append({"wikidata": asked})
+            rows = [{"tmdb": {"value": "2"}, "l": {"value": "Der Probefilm"}},
+                    {"tmdb": {"value": "2"}, "a": {"value": "Probefilm Zwei"}}]
+            return self.reply(200, json.dumps({"results": {"bindings": [r for r in rows
+                                                                        if r["tmdb"]["value"] in asked]}}).encode())
         if self.path != "/scripts/ajaxMYSQL.php":
             return self.reply(404, b"{}")
         with lock:

@@ -27,6 +27,7 @@ from urllib.request import urlopen
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import beq  # noqa: E402
+import beqmatch  # noqa: E402
 import loudness  # noqa: E402
 import storm  # noqa: E402
 
@@ -52,6 +53,9 @@ STORM_WEB_PASSWORD = os.environ.get("STORM_WEB_PASSWORD", "")   # Expert-Passwor
 BEQ_ENABLED = os.environ.get("BEQ_ENABLED", "1" if STORM_HOST and STORM_WEB_PASSWORD else "0") == "1"
 BEQ_CATALOGUE_URL = os.environ.get("BEQ_CATALOGUE_URL",
                                    "https://raw.githubusercontent.com/3ll3d00d/beqcatalogue/master/docs/")
+# Deutsche Titel der Katalogfilme (nur über deren TMDB-Nummern abgefragt); leer = aus.
+BEQ_NAMES_URL = os.environ.get("BEQ_NAMES_URL", "https://query.wikidata.org/sparql")
+beqmatch.MIN_MINUTES = float(os.environ.get("BEQ_MIN_MINUTES", beqmatch.MIN_MINUTES))
 ANALYSE_ENABLED = os.environ.get("EDEMO_ANALYSE", "1") == "1"
 FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
@@ -59,6 +63,7 @@ HA_URL = os.environ.get("HA_URL", "https://homeassistant.home.arpa/dashboard-kin
 LIBRARY_FILE = os.path.join(DATA, "library.json")
 ANALYSIS_FILE = os.path.join(DATA, "analysis.json")
 BEQ_WRITTEN_FILE = os.path.join(DATA, "beq-written.json")   # was zuletzt in den Sub-Bändern stand
+BEQ_AUTO_FILE = os.path.join(DATA, "beq-auto.json")         # automatische Zuordnung je Film
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts", ".mts", ".avi", ".webm", ".iso", ".wmv"}
 AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".aac", ".dsf", ".dff", ".ogg", ".opus",
@@ -173,8 +178,10 @@ storm_state = {"presets": [], "current": None, "checked": 0.0, "error": "", "las
 analysis_state = {"current": None, "error": "", "wake": threading.Event()}
 seen = {"path": None, "at": 0.0}   # zuletzt am Zidoo gesehener Titel (Fernbedienungsstart)
 preparing = {"text": ""}
-catalogue = beq.Catalogue(DATA, BEQ_CATALOGUE_URL) if BEQ_ENABLED else None
+catalogue = beq.Catalogue(DATA, BEQ_CATALOGUE_URL, BEQ_NAMES_URL) if BEQ_ENABLED else None
 beq_wake = threading.Event()
+beq_auto = load_json(BEQ_AUTO_FILE, {}) if catalogue else {}   # Datei -> Ergebnis der Zuordnung
+beq_auto_state = {"running": False, "wake": threading.Event()}
 
 
 def bump():
@@ -284,10 +291,30 @@ def suggest(file_id, model):
     return max(-70.0, min(STORM_MAX_VOLUME, value))
 
 
+def beq_choice(file_id):
+    """Wirksame BEQ-Wahl eines Titels: (Digest | "none" | None, von Hand gewählt?).
+
+    Eine Wahl im Bearbeiten-Dialog (auch „Kein BEQ“) gilt vor der automatischen Zuordnung.
+    """
+    if not catalogue:
+        return None, False
+    m = library["meta"].get(file_id, {})
+    if m.get("beq"):
+        return m["beq"], True
+    return (beq_auto.get(file_id) or {}).get("digest"), False
+
+
+def beq_auto_view(f):
+    a = beq_auto.get(f["id"])
+    if not a:
+        return {"pending": True}
+    return {"digest": a.get("digest"), "title": a.get("title") or "", "reason": a.get("reason") or ""}
+
+
 def demo_view(f, model=None):
     m = library["meta"].get(f["id"], {})
     default_cat = "Musik" if f["kind"] == "music" else "Film"
-    beq_digest = m.get("beq")
+    beq_digest, beq_manual = beq_choice(f["id"])
     beq_info = None
     if beq_digest and beq_digest != "none" and catalogue:
         entry = catalogue.get(beq_digest)
@@ -307,6 +334,8 @@ def demo_view(f, model=None):
         "volumeSuggested": suggest(f["id"], model) if f["section"] == "film" else None,
         "preset": m.get("preset"),
         "beq": "none" if beq_digest == "none" else (beq_info or None),
+        "beqManual": beq_manual,
+        "beqAuto": beq_auto_view(f) if catalogue and f["section"] == "film" else None,
         "analysis": analysis_view(f["id"]),
     }
 
@@ -621,7 +650,7 @@ def apply_storm(demo):
         return
     s = settings()
     meta = library["meta"].get(demo["id"], {}) if demo.get("id") else {}
-    digest = meta.get("beq") if catalogue else None
+    digest = beq_choice(demo["id"])[0] if demo.get("id") else None
     preset_name = meta.get("preset") or ""
     volume = effective_volume(demo)
     if volume is not None:
@@ -1047,8 +1076,83 @@ def beq_loop():
             retry = 3600
             with state_lock:
                 bump()
+        try:
+            if catalogue.refresh_names():
+                log(f"BEQ: {catalogue.names_status}")
+        except Exception as e:  # noqa: BLE001 – Netz, JSON
+            catalogue.names_status = f"deutsche Titel nicht geladen ({e})"
+            log(catalogue.names_status)
+            retry = min(retry, 3600)
+        beq_auto_state["wake"].set()
         beq_wake.clear()
         beq_wake.wait(retry)
+
+
+def beq_auto_loop():
+    """Ordnet jedem Film automatisch einen BEQ-Eintrag zu: neue Filme, geänderte Dateien, neuer Katalog."""
+    wake = beq_auto_state["wake"]
+    while True:
+        wake.wait(60)
+        wake.clear()
+        if not catalogue.entries:
+            continue
+        key = [beqmatch.VERSION, catalogue.version, catalogue.names_stamp]
+        with state_lock:
+            films = [f for f in files if f["section"] == "film" and f["kind"] == "video"]
+        known = {f["id"] for f in films}
+        changed = False
+        for f in films:
+            with state_lock:
+                busy = status["np"] is not None or active is not None or not media_ok
+            if busy:
+                break
+            try:
+                sig = list(file_signature(f["id"]))
+            except OSError:
+                continue
+            old = beq_auto.get(f["id"]) or {}
+            if old.get("sig") == sig and old.get("key") == key:
+                continue
+            with state_lock:
+                beq_auto_state["running"] = True
+            info = old.get("probe") if old.get("sig") == sig else None
+            if info is None:
+                try:
+                    info = loudness.probe_info(FFPROBE, os.path.join(MEDIA, *f["id"].split("/")))
+                except (loudness.AnalyseError, OSError, ValueError) as e:
+                    info = {"error": str(e)}
+            if info.get("error"):
+                result = {"digest": None, "reason": f"Datei nicht lesbar ({info['error']})"}
+            else:
+                result = beqmatch.match(
+                    {"id": f["id"], "duration": info["duration"], "tracks": info["tracks"],
+                     "containerTitle": info["title"]},
+                    catalogue.films, catalogue.names, beq.audio_hint, beq_valid)
+            result.update(sig=sig, key=key, probe=info)
+            if (old.get("digest"), old.get("reason")) != (result.get("digest"), result.get("reason")):
+                log(f"BEQ automatisch: {f['id']} → {result.get('title') or '–'}: {result['reason']}")
+            with state_lock:
+                beq_auto[f["id"]] = result
+                bump()
+            changed = True
+            time.sleep(0.05)
+        for gone in [k for k in beq_auto if k not in known and media_ok and known]:
+            with state_lock:
+                beq_auto.pop(gone, None)
+            changed = True
+        with state_lock:
+            beq_auto_state["running"] = False
+            if changed:
+                save_json(BEQ_AUTO_FILE, beq_auto)
+                bump()
+
+
+def beq_valid(entry):
+    try:
+        storm.eq_bands(entry)
+        return True
+    except storm.StormError:
+        return False
 
 
 # ------------------------------------------------------------------ API
@@ -1076,8 +1180,10 @@ def api_save_demo(body):
         raise ValueError("Die Lautstärke muss zwischen -100 und 0 dB liegen.")
     preset = str(body.get("preset") or "").strip() or None
     digest = body.get("beq")
+    if digest in ("", "auto"):
+        digest = None              # automatische Zuordnung
     beq_title = None
-    if digest not in (None, "", "none"):
+    if digest not in (None, "none"):
         digest = str(digest)
         entry = catalogue.get(digest) if catalogue else None
         if not entry:
@@ -1218,6 +1324,15 @@ def api_folder(body):
     return {"folder": library["zidooFolder"]}
 
 
+def beq_auto_summary():
+    if not catalogue:
+        return None
+    films = [f["id"] for f in files if f["section"] == "film" and f["kind"] == "video"]
+    done = [beq_auto[i] for i in films if i in beq_auto]
+    return {"films": len(films), "checked": len(done), "matched": sum(1 for a in done if a.get("digest")),
+            "running": beq_auto_state["running"]}
+
+
 def public_state():
     with state_lock:
         a = active
@@ -1235,7 +1350,9 @@ def public_state():
                       "last": storm_state["last"]},
             "beq": {"enabled": bool(catalogue),
                     "status": catalogue.status if catalogue else "",
-                    "loadedAt": catalogue.loaded_at if catalogue else 0},
+                    "loadedAt": catalogue.loaded_at if catalogue else 0,
+                    "names": catalogue.names_status if catalogue else "",
+                    "auto": beq_auto_summary()},
             "analysis": {"enabled": ANALYSE_ENABLED, "measured": measured, "failed": failed,
                          "total": sum(1 for f in files if f["kind"] == "video" or f["section"] == "film"),
                          "current": analysis_state["current"], "calibration": calibrated,
@@ -1369,6 +1486,7 @@ def main():
         loops.append(analysis_loop)
     if catalogue:
         loops.append(beq_loop)
+        loops.append(beq_auto_loop)
     for target in loops:
         threading.Thread(target=target, daemon=True).start()
     ThreadingHTTPServer.allow_reuse_address = False

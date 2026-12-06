@@ -93,10 +93,10 @@
       <p id="beqCurrent"></p>
       <div class="row wrap">
         <button type="button" id="beqNone">Kein BEQ</button>
-        <button type="button" id="beqClear" class="quiet">Noch offen lassen</button>
+        <button type="button" id="beqClear" class="quiet">Automatisch</button>
       </div>
       <div class="row">
-        <label>Im BEQ-Katalog suchen (englischer Titel, gern mit Jahr)<input id="beqQuery" type="search" autocomplete="off"></label>
+        <label>Anderen Eintrag wählen: im BEQ-Katalog suchen (englischer Titel, gern mit Jahr)<input id="beqQuery" type="search" autocomplete="off"></label>
         <button type="button" id="beqSearch">Suchen</button>
       </div>
       <p class="hint" id="beqHint"></p>
@@ -161,6 +161,7 @@
       <div class="row">
         <label>BEQ-Profil der Storm (nur vom BEQ-Preset benutzt)<input id="sBeqProfile" autocomplete="off"></label>
       </div>
+      <p class="hint">Jeder Film bekommt automatisch einen passenden Eintrag (Titel auch deutsch, Laufzeit, Tonspur); neue Filme sobald sie im Ordner liegen. Eine Wahl im Bearbeiten-Dialog gilt vorrangig.</p>
       <p class="hint">Vor einem Film mit BEQ schreibt die Startzentrale dessen Filter in die Sub-Bänder dieses Profils (Dirac/ART bleiben unberührt) und wählt danach das BEQ-Preset. Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ. Andere Profile werden nie verändert.</p>
       <div class="row wrap">
         <button type="button" id="beqRefresh">Katalog jetzt aktualisieren</button>

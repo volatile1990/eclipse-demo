@@ -42,6 +42,12 @@ def _run(cmd, timeout):
 
 
 def probe(ffprobe, path):
+    info = probe_info(ffprobe, path)
+    return info["tracks"], info["duration"]
+
+
+def probe_info(ffprobe, path):
+    """Tonspuren, Dauer (s) und Titel im Container; liest nur die Kopfdaten."""
     res = _run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
                 "-select_streams", "a", path], 120)
     if res.returncode != 0:
@@ -62,8 +68,9 @@ def probe(ffprobe, path):
             "title": tags.get("title") or "",
             "default": bool(disp.get("default")),
         })
-    duration = float((data.get("format") or {}).get("duration") or 0)
-    return tracks, duration
+    fmt = data.get("format") or {}
+    return {"tracks": tracks, "duration": float(fmt.get("duration") or 0),
+            "title": (fmt.get("tags") or {}).get("title") or ""}
 
 
 def pick_track(tracks):

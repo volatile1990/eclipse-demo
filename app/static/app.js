@@ -3,7 +3,8 @@ const $ = id => document.getElementById(id);
 let demos = [], state = null, filter = '', editing = false, query = '';
 let version = 0, noticeId = null, editId = null, gridKey = '';
 let browseStack = [];
-let editBeq = undefined;      // im Dialog gewählte BEQ-Zuordnung: undefined = offen, 'none', Objekt
+let editBeq = 'auto';         // im Dialog gewählte BEQ-Zuordnung: 'auto', 'none' oder Katalogeintrag
+let editDemo = null;
 let cur = folderFromHash();   // aktuell geöffneter Ordner, '' = oberste Ebene
 
 function el(tag, props = {}, ...children) {
@@ -61,7 +62,7 @@ function sectionKind(folder) {
 const filmContext = () => sectionKind(cur) === 'film' && (cur !== '' || sections().some(s => s.label === '' && s.kind === 'film'));
 const here = () => demos.filter(d => d.folder === cur);
 const beqOn = () => !!(state && state.beq.enabled);
-const FILM_FILTERS = [['Mit BEQ', d => d.beq && d.beq !== 'none'], ['BEQ offen', d => !d.beq],
+const FILM_FILTERS = [['Mit BEQ', d => d.beq && d.beq !== 'none'], ['Ohne BEQ', d => !d.beq || d.beq === 'none'],
                       ['Ohne Messung', d => d.analysis.status !== 'ok']];
 function categories() {
   if (filmContext()) return FILM_FILTERS.filter(f => beqOn() || !f[0].includes('BEQ')).map(f => f[0]);
@@ -158,8 +159,8 @@ function filmMeta(d) {
   const a = d.analysis || {};
   const bits = [];
   if (beqOn()) {
-    if (d.beq && d.beq !== 'none') bits.push(el('span', { class: 'badge' + (d.beq.missing ? ' warn' : '') }, 'BEQ'));
-    else if (!d.beq && beqOn()) bits.push(el('span', { class: 'quietbadge' }, 'BEQ offen'));
+    if (d.beq && d.beq !== 'none') bits.push(el('span', { class: 'badge' + (d.beq.missing ? ' warn' : ''),
+      title: (d.beqManual ? 'Von Hand: ' : 'Automatisch: ') + describeBeq(d.beq) }, 'BEQ'));
   }
   if (d.preset) bits.push(el('span', {}, d.preset));
   const v = volumeText(d);
@@ -397,15 +398,25 @@ function describeBeq(b) {
   return bits.join(' · ');
 }
 
+function autoBeqText(d) {
+  const a = d && d.beqAuto;
+  if (!a || a.pending) return 'Automatisch: wird gerade ermittelt.';
+  if (a.digest && d.beq && d.beq !== 'none' && !d.beqManual) return 'Automatisch: ' + describeBeq(d.beq) + '. ' + a.reason + '.';
+  return 'Automatisch: kein BEQ (' + a.reason + ').';
+}
+
 function renderBeqChoice() {
-  let text;
-  if (editBeq === 'none') text = 'Kein BEQ für diesen Titel.';
-  else if (editBeq && editBeq.missing) text = 'Zugeordnet war „' + (editBeq.title || editBeq.digest) + '“, der Eintrag steht aber nicht mehr im Katalog.';
-  else if (editBeq) text = 'Zugeordnet: ' + describeBeq(editBeq);
-  else text = 'Noch nicht entschieden. Ohne Zuordnung lädt die Startzentrale keine BEQ-Filter.';
+  let text, entry = null;
+  if (editBeq === 'auto') {
+    text = autoBeqText(editDemo);
+    if (editDemo && !editDemo.beqManual && editDemo.beq && editDemo.beq !== 'none') entry = editDemo.beq;
+  } else if (editBeq === 'none') text = 'Von Hand: kein BEQ für diesen Titel.';
+  else if (editBeq.missing) text = 'Von Hand zugeordnet war „' + (editBeq.title || editBeq.digest) + '“, der Eintrag steht aber nicht mehr im Katalog.';
+  else { text = 'Von Hand: ' + describeBeq(editBeq); entry = editBeq; }
+  if (entry && entry.warning) text += ' Hinweis des Autors: ' + entry.warning;
   $('beqCurrent').textContent = text;
-  $('beqCurrent').className = editBeq && editBeq !== 'none' && editBeq.warning ? 'warning' : '';
-  if (editBeq && editBeq !== 'none' && editBeq.warning) $('beqCurrent').textContent += ' Hinweis des Autors: ' + editBeq.warning;
+  $('beqCurrent').className = entry && entry.warning ? 'warning' : '';
+  $('beqClear').disabled = editBeq === 'auto';
 }
 
 async function beqSearch() {
@@ -450,7 +461,8 @@ function openDemo(d) {
   $('presetRow').hidden = !storm;
   presetOptions($('fPreset'), d.preset, 'Nicht ändern');
   $('beqSection').hidden = !(film && beqOn());
-  editBeq = d.beq || undefined;
+  editDemo = d;
+  editBeq = d.beqManual ? d.beq : 'auto';
   renderBeqChoice();
   $('beqQuery').value = d.title;
   $('beqResults').replaceChildren();
@@ -471,7 +483,7 @@ function positionOfThisFile() {
 async function saveDemo() {
   const volume = $('fVolume').value.trim().replace(',', '.').replace('−', '-');
   if (volume && !Number.isFinite(Number(volume))) throw new Error('Lautstärke: bitte eine Zahl in dB angeben, z. B. -25.');
-  const beq = editBeq === 'none' ? 'none' : editBeq ? editBeq.digest : null;
+  const beq = editBeq === 'auto' || editBeq === 'none' ? editBeq : editBeq.digest;
   await api('/api/demos', {
     id: editId, title: $('fTitle').value, subtitle: $('fSubtitle').value, category: $('fCategory').value,
     start: parseTime($('fStart').value, 'Start') || 0, end: parseTime($('fEnd').value, 'Ende'),
@@ -483,7 +495,7 @@ $('endNow').onclick = act(() => { $('fEnd').value = positionOfThisFile(); });
 $('demoTry').onclick = act(() => api('/api/play', { id: editId }));
 $('demoCancel').onclick = () => $('demoDialog').close();
 $('beqNone').onclick = () => { editBeq = 'none'; renderBeqChoice(); };
-$('beqClear').onclick = () => { editBeq = undefined; renderBeqChoice(); };
+$('beqClear').onclick = () => { editBeq = 'auto'; renderBeqChoice(); };
 $('beqSearch').onclick = act(beqSearch);
 $('beqQuery').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); act(beqSearch)(); } });
 $('analyseAgain').onclick = act(async () => {
@@ -541,8 +553,12 @@ function fillSettings() {
 
   $('sBeqSection').hidden = !beqOn();
   if (beqOn()) {
+    const au = state.beq.auto;
     $('sBeq').textContent = 'Katalog: ' + state.beq.status + (state.beq.loadedAt
-      ? ', Stand ' + new Date(state.beq.loadedAt * 1000).toLocaleDateString('de-DE') : '') + '.';
+      ? ', Stand ' + new Date(state.beq.loadedAt * 1000).toLocaleDateString('de-DE') : '') + '.'
+      + (state.beq.names ? ' ' + state.beq.names[0].toUpperCase() + state.beq.names.slice(1) + '.' : '')
+      + (au ? ' Automatisch zugeordnet: ' + au.matched + ' von ' + au.films + ' Filmen'
+        + (au.checked < au.films || au.running ? ' (läuft noch, ' + au.checked + ' geprüft)' : '') + '.' : '');
     if (document.activeElement !== $('sBeqPreset')) presetOptions($('sBeqPreset'), s.beqPreset, 'Kein BEQ-Preset');
     if (document.activeElement !== $('sBasePreset')) presetOptions($('sBasePreset'), s.basePreset, 'Das zuletzt benutzte');
     if (document.activeElement !== $('sBeqProfile')) $('sBeqProfile').value = s.beqProfile;

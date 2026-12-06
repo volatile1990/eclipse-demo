@@ -68,7 +68,8 @@ class KinoTest(unittest.TestCase):
                    EDEMO_MIGRATE_PREFIX="Demos/Preview",
                    STORM_HOST="127.0.0.1", STORM_PORT=str(cls.tport), STORM_MAX_VOLUME="-12",
                    STORM_WEB_URL=f"http://127.0.0.1:{cls.hport}/", STORM_WEB_PASSWORD="geheim",
-                   BEQ_CATALOGUE_URL=f"http://127.0.0.1:{cls.hport}/beq/")
+                   BEQ_CATALOGUE_URL=f"http://127.0.0.1:{cls.hport}/beq/",
+                   BEQ_NAMES_URL=f"http://127.0.0.1:{cls.hport}/sparql", BEQ_MIN_MINUTES="0")
         cls.procs = [
             subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "mock_zidoo.py"), str(cls.zport),
                               media, ""]),
@@ -227,7 +228,7 @@ class KinoTest(unittest.TestCase):
         # Derselbe Titel läuft weiter: nichts wird erneut gesetzt.
         def changes():
             return [c for c in self.storm_calls()["calls"]
-                    if "web" in c or c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
+                    if "web" in c or c.get("tcp", "").startswith(("ssp.preset.[", "ssp.vol.["))]
         count = len(changes())
         time.sleep(4)
         self.assertEqual(len(changes()), count)
@@ -270,6 +271,32 @@ class KinoTest(unittest.TestCase):
             start_expect_refusal("außerhalb der Startzentrale")
         finally:
             self.call("/hand-reset", base=hp)
+
+    def test_09_beq_automatic(self):
+        self.addCleanup(self.stop)
+        s = self.wait(lambda s: (s["beq"]["auto"] or {}).get("checked") == 2 and not s["beq"]["auto"]["running"],
+                      60, "automatische BEQ-Zuordnung")
+        self.assertIn("deutsche Titel für 1 von 2 Filmen", s["beq"]["names"])
+        asked = [c["wikidata"] for c in self.storm_calls()["calls"] if "wikidata" in c]
+        self.assertEqual(sorted(sum(asked, [])), ["1", "2"])        # nur TMDB-Nummern, keine Dateinamen
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "auto"})[0], 200)
+        demos = self.demos()
+        film, quiet = demos["Movies/Testfilm.mkv"], demos["Movies/Leiser Film.mkv"]
+        self.assertEqual((film["beq"]["digest"], film["beqManual"], film["beqAuto"]["digest"]),
+                         ("d-testfilm", False, "d-testfilm"))
+        self.assertIsNone(quiet["beq"])
+        self.assertIn("kein passender Film", quiet["beqAuto"]["reason"])
+        # „Kein BEQ“ von Hand gilt vor der Automatik, „Automatisch“ hebt es wieder auf.
+        self.assertEqual(self.call("/api/demos", {"id": film["id"], "beq": "none"})[0], 200)
+        self.assertEqual((self.demos()[film["id"]]["beq"], self.demos()[film["id"]]["beqManual"]), ("none", True))
+        self.assertEqual(self.call("/api/demos", {"id": film["id"], "beq": "auto"})[0], 200)
+        self.assertEqual(self.demos()[film["id"]]["beq"]["digest"], "d-testfilm")
+        # Start mit automatisch zugeordnetem BEQ: Filter in die Storm, dann BEQ-Preset.
+        self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)
+        self.assertEqual(self.call("/api/play", {"id": film["id"]})[0], 200)
+        self.wait(lambda s: s["storm"]["last"] and s["storm"]["last"]["beq"] == "Testfilm"
+                  and s["storm"]["last"]["title"] == film["title"], 20, "BEQ automatisch geladen")
+        self.assertEqual(self.storm_calls()["state"]["preset"], 2)
 
     def test_07_play_all_only_demos(self):
         self.addCleanup(self.stop)
