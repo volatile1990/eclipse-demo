@@ -71,7 +71,7 @@ Ablauf beim Start eines Films mit BEQ:
 
 Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.
 
-**Einmalig an der Storm einrichten** (Weboberfläche `https://192.168.1.230:10443`):
+**Einmalig an der Storm einrichten** (Weboberfläche `http://192.168.1.163`):
 
 1. Ein Preset **BEQ** anlegen, z. B. als Kopie des üblichen Film-Presets.
 2. In diesem Preset ein MSO-Profil mit dem Namen **BEQ** für die
@@ -95,8 +95,8 @@ Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.
 | DNS | `kino.home.arpa` → `192.168.1.175` (UniFi, `deploy/configure_dns.py`); `demo.home.arpa` bleibt für die Weiterleitung |
 | Releases | `/opt/eclipse-demo/releases/<commit>`, `current` zeigt auf das aktive |
 
-Geräte: Zidoo `192.168.1.56:9529`, StormAudio `192.168.1.230` (Steuerung
-über TCP-Port 23, BEQ über `https://192.168.1.230/mso.php`). Für den
+Geräte: Zidoo `192.168.1.56:9529`, StormAudio `192.168.1.163` (Steuerung
+über TCP-Port 23, BEQ über `http://192.168.1.163/mso.php`). Für den
 BEQ-Katalog braucht der Container Zugriff auf `raw.githubusercontent.com`.
 
 ### Umstellung von Eclipse Demo

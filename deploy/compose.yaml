@@ -24,10 +24,10 @@ services:
       UNAS_HOSTS: 192.168.1.88,unas.home.arpa,unas
       UNAS_SHARE: Cinema
       UNAS_SUBPATH: ""
-      STORM_HOST: ${STORM_HOST:-192.168.1.230}
+      STORM_HOST: ${STORM_HOST:-192.168.1.163}
       STORM_MAX_VOLUME: ${STORM_MAX_VOLUME:--15}
-      # BEQ-Filter gehen wie bei ezBEQ an den MSO-Import der Storm.
-      STORM_MSO_URL: https://${STORM_HOST:-192.168.1.230}/mso.php
+      # BEQ-Filter gehen wie bei ezBEQ an den MSO-Import der Storm (nur http).
+      STORM_MSO_URL: http://${STORM_HOST:-192.168.1.163}/mso.php
       # Nur falls die Weboberfläche der Storm ein Passwort verlangt (über .env setzen).
       STORM_WEB_USER: ${STORM_WEB_USER:-}
       STORM_WEB_PASSWORD: ${STORM_WEB_PASSWORD:-}
