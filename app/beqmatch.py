@@ -13,7 +13,7 @@ import difflib
 import re
 import unicodedata
 
-VERSION = 1          # steigt, wenn sich die Regeln ändern: dann wird neu zugeordnet
+VERSION = 4          # steigt, wenn sich die Regeln ändern: dann wird neu zugeordnet
 MIN_SCORE = 0.85     # Mindestwert für eine automatische Zuordnung
 MIN_GAP = 0.1        # Abstand zum besten anderen Film
 MIN_MINUTES = 40     # kürzere Dateien sind Trailer, Demos oder Clips
@@ -33,6 +33,7 @@ WORD_NUMBERS = {
 ROMAN = {"ii": "2", "iii": "3", "iv": "4", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}
 SYNONYMS = {"teil": "part", "kapitel": "chapter", "versus": "vs", "vol": "volume"}
 DROP = {"the", "a", "an", "der", "die", "das", "and", "und", "of", "von"}
+GENERIC = {"part", "chapter", "volume", "episode", "film", "movie"}
 
 
 def norm_tokens(text, keep_articles=False):
@@ -54,19 +55,63 @@ def norm_tokens(text, keep_articles=False):
 
 
 def title_names(titles):
-    """Vergleichsformen der Titel eines Films: ganze Titel und Untertitel (nach „:“ oder „–“)."""
+    """Vergleichsformen der Titel eines Films: ganze Titel und Teile.
+
+    Teile sind Untertitel (nach „:“ oder „–“, mindestens zwei Wörter) und Haupttitel
+    mit Folgennummer („Conjuring 3“ aus „Conjuring 3: Im Bann des Teufels“).
+    """
     out, seen = [], set()
     for t in titles:
-        for text, sub in [(t, False)] + [(part, True) for part in re.split(r"\s*(?::|\s[-–]\s)\s*", t)[1:]]:
+        parts = re.split(r"\s*(?::|\s[-–]\s)\s*", t)
+        candidates = [(t, False)] + [(part, True) for part in parts[1:]]
+        if len(parts) > 1 and _numbers(norm_tokens(parts[0])):
+            candidates.append((parts[0], True))
+        for text, sub in candidates:
             raw = norm_tokens(text, keep_articles=True)
             tokens = [w for w in raw if w not in DROP]
-            if sub and len([w for w in tokens if not w.isdigit()]) < 2:
+            words = [w for w in tokens if not w.isdigit() and w not in GENERIC]
+            if sub and len(words) < (1 if _numbers(tokens) else 2):
                 continue                   # „Teil 2“, „Origins“: zu allgemein
             key = (tuple(raw), sub)
             if tokens and key not in seen:
                 seen.add(key)
-                out.append({"raw": raw, "t": tokens, "sub": sub})
+                out.append({"raw": raw, "t": tokens, "sub": sub,
+                            "full": [w for w in norm_tokens(t) if w not in DROP]})
     return out
+
+
+def families(films, names):
+    """Je Film: eigene Titelwörter und Wörter, die mehrere Filme seiner Reihe teilen („Fluch der Karibik“).
+
+    Wörter, die nur einzelne andere Filme der Reihe tragen („Catching Fire“, „Mockingjay“), gehören nicht dazu.
+    """
+    def coll(entries):
+        return next((e.get("collection") for e in entries if e.get("collection")), "")
+
+    own = {t: {w for n in names.get(t) or () if not n["sub"] for w in n["t"]} for t in films}
+    count, size = {}, {}
+    for t, entries in films.items():
+        c = coll(entries)
+        if c:
+            size[c] = size.get(c, 0) + 1
+            for w in own[t]:
+                count[(c, w)] = count.get((c, w), 0) + 1
+    shared = {}
+    for (c, w), n in count.items():
+        if n >= max(2, (size[c] + 1) // 2):           # mindestens die Hälfte der Reihe
+            shared.setdefault(c, set()).add(w)
+    return {t: own[t] | shared.get(coll(entries), set()) for t, entries in films.items()}
+
+
+def _common_any_order(query, name):
+    left, n = list(name), 0
+    for w in query:
+        for j, v in enumerate(left):
+            if _same(w, v):
+                n += 1
+                del left[j]
+                break
+    return n
 
 
 def _numbers(tokens):
@@ -82,14 +127,17 @@ def _same(a, b):
 
 
 def _common(query, name):
-    left, n = list(name), 0
+    """Gemeinsame Wörter in gleicher Reihenfolge (längste gemeinsame Teilfolge).
+
+    „Hänsel und Gretel“ ist nicht „Gretel & Hansel“.
+    """
+    prev = [0] * (len(name) + 1)
     for w in query:
-        for j, v in enumerate(left):
-            if _same(w, v):
-                n += 1
-                del left[j]
-                break
-    return n
+        cur = [0]
+        for j, v in enumerate(name):
+            cur.append(prev[j] + 1 if _same(w, v) else max(prev[j + 1], cur[j]))
+        prev = cur
+    return prev[-1]
 
 
 def name_score(query, name):
@@ -103,10 +151,27 @@ def name_score(query, name):
     if nn - qn:
         return 0.0, False
     common = _common(query, name)
+    if common < len(query) and _common_any_order(query, name) == len(query):
+        common = len(query)                # alle Wörter der Datei im Titel, nur umgestellt („Harley Quinn Birds of Prey“)
     score = 2 * common / (len(query) + len(name))
     if qn - nn:
         score -= 0.15                      # Nummer nur in der Datei („Transformers 4 Ära …“)
-    return score, common == len(name)
+    full = common == len(name)
+    if full and len(query) > len(name) and any(not w.isdigit() for w in _tail(query, name)):
+        score -= 0.2                       # Wörter hinter dem Titel: eher ein anderer Film („Ant-Man and the Wasp“)
+    elif common == len(query) and len(name) > len(query) and any(not w.isdigit() for w in _tail(name, query)):
+        score -= 0.15                      # Titel geht weiter als die Datei („… Returns“, „… Quantumania“)
+    return score, full
+
+
+def _tail(query, name):
+    """Wörter der Datei hinter dem letzten Wort des Titels."""
+    i = 0
+    for v in name:
+        while i < len(query) and not _same(query[i], v):
+            i += 1
+        i += 1
+    return query[i:]
 
 
 def parse_name(path):
@@ -146,15 +211,16 @@ def _minutes(value):
         return 0.0
 
 
-def duration_bonus(file_min, runtime):
+def duration_bonus(file_min, runtime, long_cut_known=False):
+    """Passt die Laufzeit der Datei zum Film? long_cut_known: es gibt eine Langfassung."""
     if not file_min or not runtime:
-        return 0.0
+        return -0.2                        # nicht prüfbar: nur mit passender Jahreszahl im Namen
     d = file_min - runtime
     if abs(d) <= max(4.0, runtime * 0.04):
         return 0.1
     if abs(d) <= 12:
         return 0.0
-    if 12 < d <= 70:
+    if 12 < d <= 70 and long_cut_known:
         return -0.05                       # Langfassung
     return -0.4                            # anderer Film
 
@@ -167,11 +233,12 @@ def audio_family(hint):
     return "atmos" if h == "atmos" else h
 
 
-def match(film, films, names, audio_hint, valid):
+def match(film, films, names, audio_hint, valid, families=None):
     """Sucht den BEQ-Eintrag für eine Datei.
 
     film:   {"id", "duration" (s), "tracks" [{audio hint, default}], "containerTitle"}
     films:  {tmdb: [Katalogeinträge]}; names: {tmdb: title_names(...)} (englisch, deutsch, Aliasse)
+    families: {tmdb: Wörter aller Titel der Filmreihe} (für Treffer über den Untertitel)
     audio_hint(track) -> Katalogbezeichnung; valid(entry) -> bool (Storm kann die Filter setzen)
     Gibt {"digest"|None, "tmdb", "title", "score", "reason"} zurück.
     """
@@ -182,7 +249,7 @@ def match(film, films, names, audio_hint, valid):
     container = norm_tokens(re.sub(r"\b(4k|uhd|2160p|1080p)\b", " ", film.get("containerTitle") or "", flags=re.I))
     queries = [(q, y, 0.0, raw) for q, y, raw in variants if q]
     if container:
-        queries.append((container, None, 0.05, None))      # Containertitel zählt etwas weniger
+        queries.append((container, None, 0.3, None))       # Containertitel allein reicht nicht (oft falsch)
     if not queries:
         return {"digest": None, "reason": "kein Titel im Dateinamen"}
     scored = []
@@ -192,9 +259,14 @@ def match(film, films, names, audio_hint, valid):
         for q, year, malus, raw in queries:
             for n in names.get(tmdb) or ():
                 if n["sub"]:
-                    if _common(q, n["t"]) < len(n["t"]):
+                    # Untertitel steht vollständig in der Datei, der Rest des Namens gehört zur Filmreihe
+                    # („Fluch der Karibik Salazars Rache“). Folgennummern müssen auch hier passen.
+                    if _common(q, n["t"]) < len(n["t"]) or _numbers(n["full"]) - _numbers(q):
                         continue
-                    s, full, exact = 0.8, True, False     # Untertitel steht vollständig in der Datei
+                    rest = [w for w in q if w not in n["t"]]
+                    if rest and not set(rest) & (families or {}).get(tmdb, set()):
+                        continue
+                    s, full, exact = 0.8, True, False
                 else:
                     s, full = name_score(q, n["t"])
                     exact = raw == n["raw"]
@@ -210,7 +282,9 @@ def match(film, films, names, audio_hint, valid):
         if best[0] <= 0.5:
             continue
         runtime = _minutes(entries[0].get("runtime"))
-        bonus = duration_bonus(minutes, runtime)
+        long_cut = extended or any(EXTENDED.search(" ".join((e.get("edition") or "", e.get("note") or "")))
+                                   for e in entries)
+        bonus = duration_bonus(minutes, runtime, long_cut)
         scored.append({"score": best[0] + bonus, "exact": best[1], "full": best[2], "tmdb": tmdb,
                        "wrong_length": bonus < -0.3, "runtime": runtime})
     if not scored:

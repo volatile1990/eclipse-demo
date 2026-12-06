@@ -40,11 +40,11 @@ CATALOGUE = [
      "catalogue_url": "https://example.invalid/testfilm", "filters": [
          {"type": "LowShelf", "freq": 22.0, "gain": 5.0, "q": 0.9, "count": 1},
          {"type": "PeakingEQ", "freq": 60.0, "gain": -1.5, "q": 1.0}],
-     "warning": "", "mv": "2.5", "edition": "", "note": "", "theMovieDB": "1", "altTitle": "",
+     "warning": "", "mv": "2.5", "edition": "", "note": "", "theMovieDB": "1", "altTitle": "", "runtime": "1",
      "digest": "d-testfilm"},
     {"title": "Testfilm 2", "year": "2022", "audioTypes": ["DTS-HD MA 5.1"], "content_type": "film",
      "author": "mobe1969", "catalogue_url": "", "filters": [{"type": "LowShelf", "freq": 18, "gain": 3, "q": 0.7}],
-     "warning": "", "mv": "0", "edition": "", "note": "", "theMovieDB": "2", "altTitle": "", "digest": "d-tf2"},
+     "warning": "", "mv": "0", "edition": "", "note": "", "theMovieDB": "2", "altTitle": "", "runtime": "1", "digest": "d-tf2"},
     {"title": "Eine Serie", "year": "2021", "audioTypes": ["DD+ Atmos"], "content_type": "TV", "author": "x",
      "catalogue_url": "", "filters": [{"type": "LowShelf", "freq": 20, "gain": 4, "q": 0.7}],
      "warning": "", "mv": "0", "digest": "d-tv"},

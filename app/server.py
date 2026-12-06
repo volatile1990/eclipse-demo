@@ -1127,7 +1127,7 @@ def beq_auto_loop():
                 result = beqmatch.match(
                     {"id": f["id"], "duration": info["duration"], "tracks": info["tracks"],
                      "containerTitle": info["title"]},
-                    catalogue.films, catalogue.names, beq.audio_hint, beq_valid)
+                    catalogue.films, catalogue.names, beq.audio_hint, beq_valid, catalogue.families)
             result.update(sig=sig, key=key, probe=info)
             if (old.get("digest"), old.get("reason")) != (result.get("digest"), result.get("reason")):
                 log(f"BEQ automatisch: {f['id']} → {result.get('title') or '–'}: {result['reason']}")

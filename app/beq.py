@@ -14,6 +14,7 @@ import re
 import time
 import unicodedata
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import beqmatch
@@ -50,6 +51,8 @@ def compact(entry):
         "mv": _float(entry.get("mv")),
         "tmdb": str(entry.get("theMovieDB") or ""),
         "runtime": str(entry.get("runtime") or ""),
+        "collection": str((entry.get("collection") or {}).get("id") or "")
+        if isinstance(entry.get("collection"), dict) else str(entry.get("collection") or ""),
         "updated": int(_float(entry.get("updated_at"))),
         "url": entry.get("catalogue_url") or "",
         "filters": [{"type": f.get("type"), "freq": f.get("freq"), "gain": f.get("gain"), "q": f.get("q")}
@@ -101,7 +104,7 @@ class Catalogue:
             return
         entries = data.get("entries") or []
         version = data.get("version") or ""
-        if entries and "runtime" not in entries[0]:
+        if entries and "collection" not in entries[0]:
             version = ""           # älteres Format ohne Laufzeit: beim nächsten Abgleich neu laden
         self._use(entries, version, data.get("loadedAt") or 0)
 
@@ -124,13 +127,30 @@ class Catalogue:
         self.names = {t: beqmatch.title_names([x for e in es for x in (e["title"], e["alt"]) if x]
                                               + list(self.wikidata.get(t) or []))
                       for t, es in self.films.items()}
+        self.families = beqmatch.families(self.films, self.names)
+
+    @staticmethod
+    def _sparql(req, attempts=4):
+        """Eine Wikidata-Abfrage; bei Drosselung (429/503) warten, wie lange der Dienst verlangt."""
+        for i in range(attempts):
+            try:
+                with urlopen(req, timeout=120) as r:
+                    return json.load(r)["results"]["bindings"]
+            except HTTPError as e:
+                if e.code not in (429, 503) or i == attempts - 1:
+                    raise
+                try:
+                    wait = float(e.headers.get("Retry-After") or 0)
+                except ValueError:
+                    wait = 0
+                time.sleep(min(300.0, max(wait, 30.0 * (i + 1))))
 
     @property
     def names_stamp(self):
         """Ändert sich, wenn neue deutsche Titel dazukommen (dann wird neu zugeordnet)."""
         return sum(1 for t in self.films if self.wikidata.get(t))
 
-    def refresh_names(self, batch=400, pause=1.0):
+    def refresh_names(self, batch=200, pause=5.0):
         """Holt deutsche Titel für Katalogfilme, die noch keine Antwort von Wikidata haben."""
         if not self.names_url:
             return False
@@ -148,8 +168,7 @@ class Catalogue:
                 req = Request(self.names_url, data=urlencode({"query": query}).encode(),
                               headers={"Accept": "application/sparql-results+json",
                                        "User-Agent": "eclipse-kino/1.0"})
-                with urlopen(req, timeout=120) as r:
-                    rows = json.load(r)["results"]["bindings"]
+                rows = self._sparql(req)
                 for b in rows:
                     t = b["tmdb"]["value"]
                     for k in ("l", "a"):

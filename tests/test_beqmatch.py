@@ -27,13 +27,18 @@ FILMS = {
     "9": [entry("d-tdkr", "Batman: The Dark Knight Returns", "2012", 148)],
     "10": [entry("d-pirates5", "Pirates of the Caribbean: Dead Men Tell No Tales", "2017", 129)],
     "11": [entry("d-big", "Loud Film", "2019", 120, gain=25.0)],
+    "13": [entry("d-gh", "Gretel & Hansel", "2020", 87)],
+    "14": [entry("d-antman", "Ant-Man", "2015", 117)],
+    "15": [entry("d-tdkr2", "Batman: The Dark Knight Returns, Part 2", "2013", 76)],
     "12": [entry("d-lotr", "The Lord of the Rings: The Two Towers", "2002", 179, ("DTS-HD MA 6.1",)),
            entry("d-lotr-ext", "The Lord of the Rings: The Two Towers", "2002", 179, ("DTS-HD MA 6.1",),
                  edition="Extended")],
 }
-GERMAN = {"3": ["Harry Potter und der Feuerkelch"], "10": ["Pirates of the Caribbean: Salazars Rache"],
+GERMAN = {"3": ["Harry Potter und der Feuerkelch"],
+          "10": ["Pirates of the Caribbean: Salazars Rache", "Fluch der Karibik 5"],
           "12": ["Der Herr der Ringe: Die zwei Türme"]}
 NAMES = {t: beqmatch.title_names([e["title"] for e in es] + GERMAN.get(t, [])) for t, es in FILMS.items()}
+FAMILIES = beqmatch.families(FILMS, NAMES)
 
 
 def valid(e):
@@ -43,7 +48,7 @@ def valid(e):
 def run(name, minutes, tracks=None, container=""):
     tracks = tracks or [{"codec": "truehd", "profile": "Dolby TrueHD + Dolby Atmos", "channels": 8, "default": True}]
     return beqmatch.match({"id": "Movies/" + name, "duration": minutes * 60, "tracks": tracks,
-                           "containerTitle": container}, FILMS, NAMES, beq.audio_hint, valid)
+                           "containerTitle": container}, FILMS, NAMES, beq.audio_hint, valid, FAMILIES)
 
 
 DTS_MA = [{"codec": "dts", "profile": "DTS-HD MA", "channels": 6, "default": True}]
@@ -75,6 +80,14 @@ class MatchTest(unittest.TestCase):
     def test_extended_cut_prefers_extended_entry(self):
         self.assertEqual(run("Der Herr der Ringe die zwei Türme.mkv", 235)["digest"], "d-lotr-ext")
         self.assertEqual(run("Der Herr der Ringe die zwei Türme.mkv", 179)["digest"], "d-lotr")
+
+    def test_no_near_misses(self):
+        # Andere Reihenfolge, überzählige Wörter, nur ein falscher Containertitel: kein Treffer.
+        self.assertIsNone(run("Hänsel und Gretel Hexenjäger.mkv", 88)["digest"])
+        self.assertIsNone(run("Ant man and the Wasp.mkv", 118)["digest"])
+        self.assertIsNone(run("Unbekannt.mkv", 117, container="Ant-Man")["digest"])
+        self.assertIsNone(run("Fluch der Karibik 6.mkv", 129)["digest"])
+        self.assertIsNone(run("Dune.mkv", 175)["digest"])                  # passt zu keiner Laufzeit
 
     def test_refusals(self):
         self.assertIn("Clip", run("Dolby Atmos Trailer.mp4", 2)["reason"])
