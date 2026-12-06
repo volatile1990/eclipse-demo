@@ -190,7 +190,8 @@ function renderGrid() {
     const film = d.section === 'film';
     const sub = film ? (d.subtitle || (d.analysis && d.analysis.track) || '') : d.subtitle;
     const tile = el('div', { class: 'tile' + (isActive ? ' active' : '') + (film ? ' film' : '') },
-      el('button', { class: 'play', onclick: act(() => editing ? openDemo(d) : api('/api/play', { id: d.id })) },
+      el('button', { class: 'play', onclick: act(() => editing ? openDemo(d)
+                                                   : film ? confirmStart(d) : api('/api/play', { id: d.id })) },
         el('span', { class: 'title' }, d.title),
         sub && el('span', { class: 'subtitle' }, sub),
         el('span', { class: 'meta' },
@@ -518,6 +519,53 @@ $('demoNext').onclick = act(async () => {
   const next = [...list.slice(start + 1), ...list.slice(0, Math.max(0, start))].find(d => !d.beq);
   if (next) openDemo(next); else { $('demoDialog').close(); toast('Alle Filme in diesem Ordner sind zugeordnet.'); }
 });
+
+// ------------------------------------------------ Sicherheitsabfrage Film
+
+function startFacts(d) {
+  const facts = [];
+  const storm = state && state.storm.configured;
+  const beq = beqOn() && d.beq && d.beq !== 'none' && !d.beq.missing ? d.beq : null;
+  if (beqOn()) facts.push(['BEQ', beq ? describeBeq(beq) + (d.beqManual ? ' (von Hand)' : ' (automatisch)') : 'ohne BEQ']);
+  if (storm) {
+    const s = state.settings;
+    let preset = 'wie gerade eingestellt';
+    if (beq && s.beqPreset) preset = s.beqPreset;
+    else if (d.preset) preset = d.preset;
+    else if (beqOn() && s.beqPreset)
+      preset = 'unverändert; ist BEQ aktiv, zurück auf ' + (s.basePreset ? '„' + s.basePreset + '“' : 'das vorige Preset');
+    facts.push(['Preset', preset]);
+    let vol = 'unverändert';
+    if (d.volume != null) vol = dB(Math.min(d.volume, state.storm.maxVolume));
+    else if (s.autoVolume && d.volumeSuggested != null) vol = dB(d.volumeSuggested) + ' (aus der Pegelmessung)';
+    facts.push(['Lautstärke', vol]);
+  }
+  if (d.start) facts.push(['Start bei', fmt(d.start)]);
+  return facts;
+}
+
+function confirmStart(d) {
+  $('startTitle').textContent = d.title;
+  $('startFacts').replaceChildren(...startFacts(d).map(([k, v]) =>
+    el('li', {}, el('span', { class: 'k' }, k), el('span', { class: 'v' }, v))));
+  const np = online() ? state.playing : null;
+  const same = np && np.path && np.path.replaceAll('\\', '/').split('/').pop().toLowerCase()
+    === d.id.split('/').pop().toLowerCase();
+  let warn = '';
+  if (!online()) warn = 'Der Zidoo ist gerade nicht erreichbar.';
+  else if (same) warn = 'Dieser Film läuft bereits. Starten beginnt ihn von vorn.';
+  else if (np) warn = 'Läuft gerade: „' + (np.title || np.path.split('/').pop()) + '“. Das wird beendet.';
+  $('startWarn').textContent = warn;
+  $('startWarn').hidden = !warn;
+  $('startGo').onclick = act(async () => {
+    $('startDialog').close();
+    await api('/api/play', { id: d.id });
+  });
+  $('startDialog').showModal();
+  // Läuft schon etwas, liegt der Fokus auf „Abbrechen“: ein versehentliches Enter beendet nichts.
+  (np ? $('startCancel') : $('startGo')).focus();
+}
+$('startCancel').onclick = () => $('startDialog').close();
 
 // --------------------------------------------------------- Einstellungen
 function fillSettings() {

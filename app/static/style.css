@@ -150,6 +150,13 @@ label.check input { width: 24px; height: 24px; min-height: 0; padding: 0; accent
 .quietbadge { border: 1px solid var(--line); border-radius: 6px; padding: 0 7px; font-size: 13px; line-height: 20px; }
 .warning { color: #f0a27f; }
 #beqCurrent { margin: 0; }
+.lead { margin: 0; font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
+.facts { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 12px; }
+.facts li { display: flex; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 16px; }
+.facts li:last-child { border-bottom: 0; }
+.facts .k { flex: none; width: 112px; color: var(--muted); }
+.facts .v { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#startWarn { margin: 0; }
 .results { max-height: 40vh; }
 .results button { flex-direction: column; align-items: flex-start; gap: 2px; min-height: 56px; }
 .results button.match { box-shadow: inset 4px 0 0 var(--accent); }

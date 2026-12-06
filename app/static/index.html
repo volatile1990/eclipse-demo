@@ -187,6 +187,20 @@
   </div>
 </dialog>
 
+<dialog id="startDialog" aria-labelledby="startHeading" aria-describedby="startFacts">
+  <div class="body">
+    <h2 id="startHeading">Film starten?</h2>
+    <p id="startTitle" class="lead"></p>
+    <ul id="startFacts" class="facts"></ul>
+    <p id="startWarn" class="warning" hidden></p>
+    <div class="actions">
+      <span class="spacer"></span>
+      <button type="button" id="startCancel" class="quiet">Abbrechen</button>
+      <button type="button" id="startGo" class="primary">Starten</button>
+    </div>
+  </div>
+</dialog>
+
 <div id="toast" role="alert" hidden></div>
 <script src="app.js"></script>
 </body>
