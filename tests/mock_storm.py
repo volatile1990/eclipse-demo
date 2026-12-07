@@ -54,12 +54,17 @@ CATALOGUE = [
 ]
 
 
+def tcp_preset():
+    # Wie die echte Storm nach Änderungen über die Weboberfläche: ein gelöschtes Preset.
+    return 428 if state.get("stale") else state["preset"]
+
+
 def answer(line):
     """Antwortzeilen auf einen Befehl."""
     if line == "ssp.procstate":
         return ["ssp.procstate.[2]"]
     if line == "ssp.preset":
-        return [f"ssp.preset.[{state['preset']}]"]
+        return [f"ssp.preset.[{tcp_preset()}]"]
     if line == "ssp.preset.list":
         return (["ssp.preset.start"]
                 + [f'ssp.preset.list.["{n}", {i}, "[1]", 0, 0, 0, 0, 0]' for i, n in PRESETS.items()]
@@ -67,8 +72,7 @@ def answer(line):
     if line.startswith("ssp.preset.[") and line.endswith("]"):
         wanted = int(line[len("ssp.preset.["):-1])
         if wanted in PRESETS:
-            state["preset"] = wanted
-            state["profile"] = PRESET_PROFILE[wanted]
+            state.update(preset=wanted, profile=PRESET_PROFILE[wanted], stale=False)
         return [f"ssp.preset.[{state['preset']}]"]
     if line.startswith("ssp.vol.[") and line.endswith("]"):
         state["vol"] = float(line[len("ssp.vol.["):-1])
@@ -84,7 +88,7 @@ def answer(line):
 def client(conn):
     with conn:
         with lock:
-            initial = ["ssp.power.on", "ssp.procstate.[2]", f"ssp.preset.[{state['preset']}]",
+            initial = ["ssp.power.on", "ssp.procstate.[2]", f"ssp.preset.[{tcp_preset()}]",
                        f"ssp.vol.[{state['vol']:.1f}]", "ssp.mute." + ("on" if state["mute"] else "off")]
         conn.sendall(("\n".join(initial) + "\n").encode())
         buf = b""
@@ -138,11 +142,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def g_state(self):
         active = state["profile"]
-        plist = [{"id": i, "name": n, "eq": PRESET_PROFILE[i], "active": int(i == state["preset"])}
-                 for i, n in PRESETS.items()]
+        # "active" heißt in der echten Presetliste nur „verfügbar“: steht bei allen auf 1.
+        plist = [{"id": i, "name": n, "eq": PRESET_PROFILE[i], "active": 1} for i, n in PRESETS.items()]
         if web["shared_profile"]:
             plist[2]["eq"] = 594
-        # Wie die echte Storm: "Preset" kann veraltet sein, maßgeblich ist "active" in der Liste.
+        # Wie die echte Storm: "Preset" kann veraltet sein (gelöschtes Preset 428).
         return {"Preset": 428, "ActiveProfile": active,
                 "EqList": [{"id": 1, "name": "Downmix", "zone_id": 1, "active": 1}]
                 + [{"id": i, "name": n, "zone_id": 2, "active": int(i == active)} for i, n in PROFILES.items()],
@@ -181,8 +185,7 @@ class Handler(BaseHTTPRequestHandler):
                                                    "eqs": {f"{k[0]}/{k[1]}": v for k, v in EQS.items()}}).encode())
         if url.path == "/set-preset":     # jemand wählt an der Storm ein Preset
             with lock:
-                state["preset"] = int(q["id"])
-                state["profile"] = PRESET_PROFILE[state["preset"]]
+                state.update(preset=int(q["id"]), profile=PRESET_PROFILE[int(q["id"])], stale=q.get("stale") == "1")
             return self.reply(200, b"{}")
         if url.path == "/share-profile":
             web["shared_profile"] = q.get("on") == "1"

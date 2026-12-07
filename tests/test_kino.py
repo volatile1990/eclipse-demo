@@ -232,7 +232,7 @@ class KinoTest(unittest.TestCase):
         self.addCleanup(self.stop)
         self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
         self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
-        self.call("/set-preset?id=4", base=hp)                  # von Hand: LFE +5
+        self.call("/set-preset?id=4&stale=1", base=hp)          # von Hand: LFE +5; TCP meldet ein altes Preset
         before = len(self.storm_calls()["calls"])
         self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
         steps = [(c["web"], c["profile"]) if "web" in c else c["tcp"] for c in self.storm_calls()["calls"][before:]

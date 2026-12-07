@@ -278,7 +278,13 @@ class Layout:
         self.active_profile = int(st.get("ActiveProfile") or 0)
 
     def active_preset(self):
-        found = [p["id"] for p in self.presets if p["active"]]
+        """Das Preset, dessen Profil aktiv ist (eindeutig) oder None.
+
+        "active" in der Presetliste heißt nur „verfügbar“ (steht bei allen auf 1), und
+        "Preset" in g_state kann wie die TCP-API ein gelöschtes Preset melden.
+        """
+        active = {p["id"] for p in self.profiles if p["active"]} | {self.active_profile}
+        found = [p["id"] for p in self.presets if p["eq"] in active]
         return found[0] if len(found) == 1 else None
 
     def active_in_zone(self, zone):
