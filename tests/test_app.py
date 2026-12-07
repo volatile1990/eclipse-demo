@@ -2,8 +2,10 @@
 
 python -m unittest discover -s tests -v
 """
+import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,6 +24,15 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js fehlt")
+class ScriptTest(unittest.TestCase):
+    def test_app_js_parses(self):
+        # Ein Syntaxfehler legt die ganze Seite lahm, ohne dass ein API-Test es merkt.
+        result = subprocess.run(["node", "--check", os.path.join(ROOT, "app", "static", "app.js")],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class EclipseDemoTest(unittest.TestCase):
@@ -161,6 +172,16 @@ class EclipseDemoTest(unittest.TestCase):
         self.wait(lambda s: s["active"] and s["active"]["id"] == first, what="erste")
         self.call("/api/pause", {})
         self.wait(lambda s: s["playing"] and s["playing"]["state"] == "paused", what="Pause")
+        # Mit Zielzustand: schon pausiert, also keine Taste; ein Doppelklick hebt sich nicht auf.
+        keys = lambda: sum(1 for c in self.zcalls() if c["query"].get("key") == "Key.MediaPlay.Pause")
+        before = keys()
+        self.assertEqual(self.call("/api/pause", {"state": "paused"})[0], 200)
+        self.assertEqual(keys(), before)
+        self.assertEqual(self.call("/api/pause", {"state": "playing"})[0], 200)
+        self.assertEqual(self.call("/api/pause", {"state": "playing"})[0], 200)
+        self.assertEqual(keys(), before + 1)
+        self.wait(lambda s: s["playing"] and s["playing"]["state"] == "playing", what="Weiter")
+        self.assertEqual(self.call("/api/pause", {"state": "laut"})[0], 400)
         self.assertEqual(self.call("/api/next", {})[0], 200)
         self.wait(lambda s: s["active"] and s["active"]["index"] == 1 and s["active"]["phase"] == "running",
                   what="nächste")
@@ -189,6 +210,18 @@ class EclipseDemoTest(unittest.TestCase):
         a = self.demos()[0]
         self.assertEqual(self.call("/api/demos", {"id": a["id"], "start": 50, "end": 40})[0], 400)
         self.assertEqual(self.call("/api/demos", {"id": a["id"], "volume": 5})[0], 400)
+        # NaN, Unendlich und Riesenwerte brächen sonst jede Zustandsabfrage dieses Titels.
+        for bad in ("NaN", "Infinity", 1e308):
+            self.assertEqual(self.call("/api/demos", {"id": a["id"], "end": bad})[0], 400, bad)
+        self.assertEqual(self.call("/api/state")[0], 200)
+        # Eine kaputte Content-Length bekommt eine Antwort statt eines Abbruchs.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.putrequest("POST", "/api/stop")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "-5")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
         self.assertEqual(self.call("/api/play", {"id": a["id"]}, ctype="text/plain")[0], 415)
         self.assertEqual(self.call("/api/folder", {"path": "/tmp/ramfs/smb"})[0], 400)
         with urlopen(f"http://127.0.0.1:{self.port}/") as r:

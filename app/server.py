@@ -14,6 +14,7 @@ Nur Python-Standardbibliothek (plus ffmpeg für die Pegelmessung).
 Konfiguration über Umgebungsvariablen (README).
 """
 import json
+import math
 import os
 import statistics
 import sys
@@ -21,7 +22,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import urlopen
 
@@ -108,6 +109,10 @@ class ZidooError(Exception):
 
 class PlaybackChanged(Exception):
     pass
+
+
+class NotStarted(Exception):
+    """Ein Start wurde abgelehnt, bevor irgendetwas geändert oder gesendet wurde."""
 
 
 def log(text):
@@ -407,6 +412,8 @@ def zidoo_get(path, timeout=2.5):
     try:
         with urlopen(f"http://{ZIDOO_HOST}:{ZIDOO_PORT}/{path}", timeout=timeout) as r:
             raw = r.read()
+    except HTTPError as e:
+        raise ZidooError(f"Der Zidoo meldet einen Fehler (HTTP {e.code}).")
     except (OSError, URLError):
         raise ZidooError("Der Zidoo antwortet nicht. Ist das Kino eingeschaltet?")
     try:
@@ -970,6 +977,12 @@ def snapshot(demo):
 def start_demo(demo, queue=None, index=0):
     global active, generation
     with command_lock:
+        # Erst prüfen, ob der Zidoo antwortet: sonst stellte die Storm für einen Film um, der
+        # nie startet. Noch ist nichts geändert, also eine eindeutige Absage.
+        try:
+            zidoo_get("ZidooVideoPlay/getPlayStatus")
+        except ZidooError as e:
+            raise NotStarted(str(e))
         with state_lock:
             active = None
             generation += 1
@@ -996,8 +1009,18 @@ def stop_playback():
         zidoo_key("Key.MediaStop")
 
 
-def pause_playback():
+def pause_playback(want=None):
+    """Pause/Weiter. Mit `want` ("paused"/"playing") nur, wenn der frisch gelesene Zustand anders
+    ist: so heben sich ein Doppelklick oder ein veralteter Zustand nicht gegenseitig auf."""
+    if want not in (None, "paused", "playing"):
+        raise ValueError("Unbekannter Wiedergabezustand.")
     with command_lock:
+        if want:
+            np = now_playing()
+            if not np:
+                raise PlaybackChanged("Gerade läuft nichts.")
+            if np["state"] == want:
+                return
         zidoo_key("Key.MediaPlay.Pause")
 
 
@@ -1276,6 +1299,25 @@ def run_action(action):
         set_notice(str(e))
 
 
+def resilient(loop):
+    """Hält einen Hintergrund-Thread am Leben: Nach einem unerwarteten Fehler läuft er weiter,
+    statt still zu enden, und seine Anzeige bleibt nicht auf „läuft“ stehen."""
+    def run():
+        while True:
+            try:
+                loop()
+            except Exception as e:
+                log(f"Fehler in {loop.__name__}: {e!r}")
+                with state_lock:
+                    beq_auto_state["running"] = False
+                    analysis_state["current"] = None
+                    folder_search["running"] = False
+                    bump()
+                time.sleep(10)
+    run.__name__ = loop.__name__
+    return run
+
+
 def engine_loop():
     while True:
         try:
@@ -1475,7 +1517,13 @@ def find_demo(demo_id):
 def api_save_demo(body):
     def number(key):
         v = body.get(key)
-        return None if v in (None, "") else float(v)
+        if v in (None, ""):
+            return None
+        f = float(v)
+        # NaN, Unendlich oder Riesenwerte brächen später jede Zustandsabfrage dieses Titels.
+        if not math.isfinite(f) or abs(f) > 48 * 3600:
+            raise ValueError("Bitte eine gültige Zeit bzw. Lautstärke angeben.")
+        return f
 
     demo = find_demo(str(body.get("id") or ""))
     title = str(body.get("title") or "").strip()
@@ -1758,7 +1806,7 @@ ROUTES = {
     "/api/next": api_next,
     "/api/seek": api_seek,
     "/api/stop": lambda body: stop_playback(),
-    "/api/pause": lambda body: pause_playback(),
+    "/api/pause": lambda body: pause_playback(body.get("state")),
     "/api/track": api_track,
     "/api/key": api_key,
     "/api/volume": api_volume,
@@ -1810,10 +1858,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(fn())
         except PlaybackChanged as e:
             self.send_json({"error": str(e)}, 409)
+        except NotStarted as e:
+            self.send_json({"error": str(e)}, 503)
         except ZidooError as e:
             self.send_json({"error": str(e)}, 502)
-        except (ValueError, KeyError, TypeError) as e:
+        except storm.StormError as e:
+            self.send_json({"error": str(e)}, 502)
+        except KeyError as e:
+            self.send_json({"error": f"Angabe fehlt: {e}"}, 400)
+        except (ValueError, TypeError, OverflowError) as e:
             self.send_json({"error": str(e)}, 400)
+        except Exception as e:      # nie eine Anfrage ohne Antwort lassen
+            log(f"Fehler in {self.path}: {e.__class__.__name__}: {e}")
+            self.send_json({"error": "Interner Fehler im Kino. Details stehen im Protokoll."}, 500)
 
     def do_GET(self):
         url = urlparse(self.path)
@@ -1841,7 +1898,12 @@ class Handler(BaseHTTPRequestHandler):
         # Nur JSON: fremde Webseiten können ohne CORS-Freigabe keine solchen Anfragen senden.
         if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
             return self.send_json({"error": "Nur JSON-Anfragen"}, 415)
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self.send_json({"error": "Ungültige Anfrage"}, 400)
         if length > 65536:
             return self.send_json({"error": "Anfrage zu groß"}, 413)
         raw = self.rfile.read(length) if length else b""
@@ -1871,7 +1933,7 @@ def main():
         loops.append(beq_loop)
         loops.append(beq_auto_loop)
     for target in loops:
-        threading.Thread(target=target, daemon=True).start()
+        threading.Thread(target=resilient(target), daemon=True).start()
     ThreadingHTTPServer.allow_reuse_address = False
     try:
         server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

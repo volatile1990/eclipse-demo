@@ -34,6 +34,15 @@ function toast(text) {
   toastTimer = setTimeout(() => { $('toast').hidden = true; }, 6000);
 }
 const act = fn => async (...args) => { try { await fn(...args); } catch (e) { toast(e.message); } };
+// Start, Pause, Nächste und Stopp: Ein zweiter Klick, solange der erste läuft, wird ignoriert
+// (sonst startet ein Doppelklick zweimal oder überspringt eine Demo).
+let commandBusy = false;
+const command = fn => act(async (...args) => {
+  if (commandBusy) return;
+  commandBusy = true;
+  document.body.classList.add('busy');
+  try { await fn(...args); } finally { commandBusy = false; document.body.classList.remove('busy'); }
+});
 
 function fmt(sec) {
   sec = Math.max(0, Math.round(sec));
@@ -198,7 +207,7 @@ function renderGrid() {
     const sub = film ? (d.subtitle || (d.analysis && d.analysis.track) || '') : d.subtitle;
     const tile = el('div', { class: 'tile' + (isActive ? ' active' : '') + (film ? ' film' : '') },
       el('button', { class: 'play', onclick: act(() => editing ? openDemo(d)
-                                                   : film ? confirmStart(d) : api('/api/play', { id: d.id })) },
+                                                   : film ? confirmStart(d) : command(() => api('/api/play', { id: d.id }))()) },
         el('span', { class: 'title' }, d.title),
         sub && el('span', { class: 'subtitle' }, sub),
         el('span', { class: 'meta' },
@@ -508,7 +517,7 @@ async function saveDemo() {
 
 $('startNow').onclick = act(() => { $('fStart').value = positionOfThisFile(); });
 $('endNow').onclick = act(() => { $('fEnd').value = positionOfThisFile(); });
-$('demoTry').onclick = act(() => api('/api/play', { id: editId }));
+$('demoTry').onclick = command(() => api('/api/play', { id: editId }));
 $('demoCancel').onclick = () => $('demoDialog').close();
 $('beqNone').onclick = () => { editBeq = 'none'; renderBeqChoice(); };
 $('beqClear').onclick = () => { editBeq = 'auto'; renderBeqChoice(); };
@@ -578,7 +587,7 @@ function confirmStart(d) {
   else if (np) warn = 'Läuft gerade: „' + (np.title || np.path.split('/').pop()) + '“. Das wird beendet.';
   $('startWarn').textContent = warn;
   $('startWarn').hidden = !warn;
-  $('startGo').onclick = act(async () => {
+  $('startGo').onclick = command(async () => {
     $('startDialog').close();
     await api('/api/play', { id: d.id });
   });
@@ -638,8 +647,7 @@ function fillSettings() {
       + (au ? ' Automatisch zugeordnet: ' + au.matched + ' von ' + au.films + ' Filmen'
         + (au.checked < au.films || au.running ? ' (läuft noch, ' + au.checked + ' geprüft)' : '') + '.' : '');
     if (document.activeElement !== $('sBeqProfiles'))
-      $('sBeqProfiles').value = Object.entries(s.beqProfiles || {}).map(([k, v]) => k + ' = ' + v).join('
-');
+      $('sBeqProfiles').value = Object.entries(s.beqProfiles || {}).map(([k, v]) => k + ' = ' + v).join('\n');
     if (document.activeElement !== $('sBasePreset')) presetOptions($('sBasePreset'), s.basePreset, 'Das zum BEQ-Profil passende');
     if (document.activeElement !== $('sBeqProfile')) $('sBeqProfile').value = s.beqProfile;
     const bq = state.storm.beq || { profiles: {} };
@@ -717,10 +725,12 @@ $('editToggle').onclick = () => {
   render(true);
 };
 $('search').addEventListener('input', () => { query = $('search').value; render(true); });
-$('playAll').onclick = act(() => api('/api/playall', { folder: cur, category: filter || null }));
-$('barPause').onclick = act(() => api('/api/pause', {}));
-$('barNext').onclick = act(() => api('/api/next', {}));
-$('barStop').onclick = act(() => api('/api/stop', {}));
+$('playAll').onclick = command(() => api('/api/playall', { folder: cur, category: filter || null }));
+// Der gewünschte Zustand statt eines blinden Umschalters: Kino prüft frisch und sendet nur bei Bedarf.
+$('barPause').onclick = command(() => api('/api/pause',
+  { state: state && state.playing && state.playing.state === 'paused' ? 'playing' : 'paused' }));
+$('barNext').onclick = command(() => api('/api/next', {}));
+$('barStop').onclick = command(() => api('/api/stop', {}));
 
 // ---------------------------------------------------------------- Takt
 let pollNumber = 0, appliedPoll = 0;

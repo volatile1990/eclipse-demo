@@ -80,7 +80,10 @@ class Session:
         self._read((None, seconds))
 
     def command(self, text, expect=None, seconds=3.0):
-        self.sock.sendall((text + "\n").encode("ascii"))
+        try:
+            self.sock.sendall((text + "\n").encode("ascii"))
+        except OSError as e:          # Storm hat getrennt (Standby, Neustart)
+            raise StormError(f"Die Verbindung zur StormAudio ist abgebrochen ({e}).")
         return self._read((expect, seconds))
 
 
@@ -125,14 +128,22 @@ def select(session, preset_id=None, volume=None):
         m = PRESET_NOW.match(line)
         if m:
             current = int(m.group(1))
+    failure = None
     if preset_id is not None:
         line = session.command(f"ssp.preset.[{int(preset_id)}]", lambda l: PRESET_NOW.match(l) is not None, 6.0)
         if line:
             current = int(PRESET_NOW.match(line).group(1))
         if current != int(preset_id):
-            raise StormError(f"StormAudio hat das Preset {preset_id} nicht übernommen.")
+            failure = StormError(f"StormAudio hat das Preset {preset_id} nicht übernommen.")
+    # Die Lautstärke gilt auch, wenn das Preset nicht umschaltet: sonst liefe der Film mit
+    # der (womöglich viel höheren) Lautstärke des vorigen.
     if volume is not None:
-        session.command(f"ssp.vol.[{float(volume):.1f}]", lambda l: l.startswith("ssp.vol."), 2.0)
+        line = session.command(f"ssp.vol.[{float(volume):.1f}]", lambda l: VOLUME_NOW.match(l) is not None, 2.0)
+        if line is None:
+            raise StormError("StormAudio hat die Lautstärke nicht bestätigt."
+                             + (f" {failure}" if failure else ""))
+    if failure:
+        raise failure
     return current
 
 
