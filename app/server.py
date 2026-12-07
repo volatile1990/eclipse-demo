@@ -974,7 +974,8 @@ def snapshot(demo):
     return {**demo, "path": zidoo_path(demo["id"])}
 
 
-def start_demo(demo, queue=None, index=0):
+def start_demo(demo, queue=None, index=0, resume_ms=None):
+    """`resume_ms`: Fortsetzposition (Weiterschauen), getrennt von Start/Ende der Szene."""
     global active, generation
     with command_lock:
         # Erst prüfen, ob der Zidoo antwortet: sonst stellte die Storm für einen Film um, der
@@ -997,7 +998,8 @@ def start_demo(demo, queue=None, index=0):
             seen.update(path=demo["path"], at=time.time())
             active = {"demo": demo, "phase": "starting", "since": time.time(), "seeks": 0,
                       "seekAt": 0.0, "lastPos": 0, "lastDur": 0, "idle": 0, "offline": 0,
-                      "queue": queue or [], "index": index}
+                      "queue": queue or [], "index": index, "resumeMs": resume_ms,
+                      "userSeek": False}
 
 
 def stop_playback():
@@ -1090,6 +1092,8 @@ def api_seek(body):
             status["np"] = {**np, "position": target}
             if active:
                 active["lastPos"], active["lastDur"] = target, np["duration"]
+                # Ein eigener Sprung (auch zurück vor die Fortsetzposition) wird nie zurückgeholt.
+                active["userSeek"] = True
         return {"positionMs": target}
 
 
@@ -1224,15 +1228,26 @@ def engine_step():
         mine = np is not None and (np["path"] == a["playingPath"] if "playingPath" in a
                                    else same_file(np["path"], demo["path"]))
 
+        resume_ms = a.get("resumeMs")
+        # Ziel des ersten Sprungs: die Fortsetzposition, sonst die Startzeit der Szene. Die
+        # Spulgrenzen (seek_window) bleiben in beiden Fällen Start und Ende der Szene.
+        target_ms = resume_ms or start_ms
+
         def seek():
             a["seeks"] += 1
             a["seekAt"] = now
-            return ("seek", generation, np["kind"], start_ms)
+            return ("seek", generation, np["kind"], target_ms)
 
         if a["phase"] == "starting":
             if mine and np["duration"] > 0:
                 a["playingPath"] = np["path"]
-                if start_ms > 0:
+                if resume_ms and resume_ms > np["duration"] - 10_000:
+                    # Erst jetzt ist die Länge bekannt: am Dateiende fortzusetzen hieße sofort Schluss.
+                    a["resumeMs"] = resume_ms = None
+                    target_ms = start_ms
+                    begins = "bei der Startzeit" if start_ms else "von vorn"
+                    set_notice(f"„{demo['title']}“ beginnt {begins}: Die Fortsetzposition liegt am Ende der Datei.")
+                if target_ms > 0:
                     a["phase"] = "seeking"
                     return seek()
                 a["phase"] = "running"
@@ -1246,20 +1261,24 @@ def engine_step():
                 if np is not None or now - a["seekAt"] > 5:
                     active = None
                 return None
-            if np["position"] >= start_ms - 3000:
+            if np["position"] >= target_ms - 3000:
                 a["phase"] = "running"
             elif now - a["seekAt"] > 3:
                 if a["seeks"] >= 4:
                     a["phase"] = "running"
-                    set_notice(f"„{demo['title']}“: Sprung zur Startzeit hat nicht geklappt.")
+                    goal = "Fortsetzposition" if resume_ms else "Startzeit"
+                    set_notice(f"„{demo['title']}“: Sprung zur {goal} hat nicht geklappt.")
                 else:
                     return seek()
             return None
 
         if mine:
             a["idle"] = 0
-            # Zidoo hat die Datei nach unserem Sprung noch einmal von vorn begonnen
-            if (start_ms and np["position"] < start_ms - 5000
+            # Zidoo hat die Datei nach unserem Sprung noch einmal von vorn begonnen. Beim
+            # Fortsetzen zählt nur ein Neubeginn nahe der Startzeit als solcher, und ein
+            # eigener Sprung über /api/seek wird nie zurückgeholt.
+            restart_below = min(target_ms - 5000, start_ms + 15_000) if resume_ms else start_ms - 5000
+            if (target_ms and not a["userSeek"] and np["position"] < restart_below
                     and now - a["since"] < 40 and a["seeks"] < 4):
                 return seek()
             a["lastPos"], a["lastDur"] = np["position"], np["duration"]
@@ -1690,8 +1709,25 @@ def api_move(body):
             bump()
 
 
+def resume_position(body, demo):
+    """Optionale Fortsetzposition in ms (Weiterschauen). None: ab der Startzeit der Szene.
+
+    Sie verschiebt nur den ersten Sprung; Start und Ende der Szene bleiben die Spulgrenzen.
+    Ungültige Werte werden abgelehnt, bevor irgendetwas geändert wird (400)."""
+    value = body.get("resumeMs")
+    if value is None:
+        return None
+    if type(value) is not int or value < 0 or value > 48 * 3600 * 1000:
+        raise ValueError("Die Fortsetzposition ist eine ganze Zahl von Millisekunden (höchstens 48 Stunden).")
+    if demo["end"] is not None and value >= float(demo["end"]) * 1000:
+        raise ValueError("Die Fortsetzposition liegt hinter dem Ende der Szene.")
+    return value if value > int(demo["start"] * 1000) else None
+
+
 def api_play(body):
-    start_demo(snapshot(find_demo(str(body.get("id")))))
+    demo = find_demo(str(body.get("id")))
+    resume_ms = resume_position(body, demo)
+    start_demo(snapshot(demo), resume_ms=resume_ms)
 
 
 def api_play_all(body):
@@ -1792,7 +1828,8 @@ def public_state():
             "preparing": preparing["text"],
             "active": None if not a else {
                 "id": a["demo"]["id"], "phase": a["phase"], "start": a["demo"]["start"],
-                "end": a["demo"]["end"], "index": a["index"], "count": len(a["queue"])},
+                "end": a["demo"]["end"], "resumeMs": a["resumeMs"], "index": a["index"],
+                "count": len(a["queue"])},
             "notice": dict(notice),
             "version": version,
         }

@@ -373,6 +373,70 @@ class EclipseDemoTest(unittest.TestCase):
         self.assertEqual(self.call("/api/seek", {"token": seek, "offsetMs": 0})[0], 400)
         self.assertEqual(self.call("/api/seek", {"token": seek, "offsetMs": 7 * 3600 * 1000})[0], 400)
 
+    def test_15_resume_position_separate_from_scene(self):
+        self.addCleanup(self.stop)
+        demo_id = "02_Zweite_Szene.mp4"
+        path = FOLDER + "/" + demo_id
+        self.assertEqual(self.call("/api/demos", {"id": demo_id, "start": 10, "end": ""})[0], 200)
+        before = len(self.zcalls())
+        for bad in (-1, 1.5, True, "60000", 48 * 3600 * 1000 + 1):
+            with self.subTest(resumeMs=bad):
+                self.assertEqual(self.call("/api/play", {"id": demo_id, "resumeMs": bad})[0], 400)
+        # Abgelehnt, bevor irgendetwas an den Zidoo ging.
+        self.assertFalse(any(c["path"].endswith("/openFile") for c in self.zcalls()[before:]))
+
+        self.assertEqual(self.call("/api/play", {"id": demo_id, "resumeMs": 60_000})[0], 200)
+        s = self.wait(lambda s: s.get("seek") and s["active"] and s["active"]["phase"] == "running",
+                      what="fortgesetzt")
+        self.call("/api/pause", {"state": "paused"})
+        self.assertEqual((s["active"]["resumeMs"], s["active"]["start"]), (60_000, 10))
+        self.assertGreaterEqual(s["playing"]["position"], 57_000)
+        # Die Szene bleibt die Spulgrenze; nur der erste Sprung geht zur Fortsetzposition.
+        self.assertEqual((s["seek"]["startMs"], s["seek"]["endMs"]), (10_000, 120_000))
+        seeks = [c["query"] for c in self.zcalls()[before:] if c["path"].endswith("/seekTo")]
+        self.assertEqual(seeks, [{"positon": "60000"}])
+
+        # Der Zidoo beginnt die Datei kurz nach dem Sprung von vorn: zurück zur Fortsetzposition.
+        self.remote_open(path)
+        self.wait(lambda s: s["playing"] and s["playing"]["position"] >= 57_000 and s["active"],
+                  what="erneut fortgesetzt")
+        self.call("/api/pause", {"state": "paused"})
+        token = self.wait(lambda s: s.get("seek") and s["playing"]["state"] == "paused")["seek"]["token"]
+
+        # Ein eigener Sprung zurück vor die Fortsetzposition bleibt stehen.
+        n = len(self.zcalls())
+        self.assertEqual(self.seek(token, positionMs=12_000), 12_000)
+        time.sleep(1.6)
+        s = self.state()
+        self.assertEqual((s["playing"]["position"], s["active"]["phase"]), (12_000, "running"))
+        seeks = [c["query"] for c in self.zcalls()[n:] if c["path"].endswith("/seekTo")]
+        self.assertEqual(seeks, [{"positon": "12000"}])
+
+    def test_16_resume_outside_scene_or_file(self):
+        self.addCleanup(self.stop)
+        scene = "01 Größter Film & Co %2F.mkv"
+        self.assertEqual(self.call("/api/demos", {"id": scene, "start": 30, "end": 60})[0], 200)
+        before = len(self.zcalls())
+        code, body, _ = self.call("/api/play", {"id": scene, "resumeMs": 60_000})
+        self.assertEqual(code, 400, body)
+        self.assertFalse(any(c["path"].endswith("/openFile") for c in self.zcalls()[before:]))
+
+        # Vor dem Szenenstart: ab der Startzeit, ohne Fortsetzposition.
+        self.assertEqual(self.call("/api/play", {"id": scene, "resumeMs": 5_000})[0], 200)
+        s = self.wait(lambda s: s["active"] and s["active"]["phase"] == "running", what="Szenenstart")
+        self.assertIsNone(s["active"]["resumeMs"])
+        seeks = [c["query"] for c in self.zcalls()[before:] if c["path"].endswith("/seekTo")]
+        self.assertEqual(seeks, [{"positon": "30000"}])
+        self.stop()
+
+        # In den letzten zehn Sekunden der Datei: von vorn, mit Hinweis.
+        notice = self.state()["notice"]["id"]
+        n = len(self.zcalls())
+        self.assertEqual(self.call("/api/play", {"id": "Musik/Lied.flac", "resumeMs": 115_000})[0], 200)
+        s = self.wait(lambda s: s["notice"]["id"] != notice, what="Hinweis")
+        self.assertIn("von vorn", s["notice"]["text"])
+        self.assertFalse(any(c["path"].endswith("/seekTo") for c in self.zcalls()[n:]))
+
 
 if __name__ == "__main__":
     unittest.main()
