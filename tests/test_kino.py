@@ -174,6 +174,22 @@ class KinoTest(unittest.TestCase):
         film = self.demos()["Movies/Testfilm.mkv"]
         self.assertEqual(film["beq"]["title"], "Testfilm")
 
+    def beq_bands_in(self, eqs, profile):
+        for ch in (4, 5):
+            bands = eqs[f"{profile}/{ch}"]
+            self.assertEqual([(b["type"], b["frequency"], b["gain"], b["q"]) for b in bands[:2]],
+                             [(21, 22, 1010, 0.9), (23, 60, 945, 1.0)])
+            self.assertTrue(all(b["type"] == 0 for b in bands[2:]))
+
+    def wait_copies(self, before, count):
+        end = time.time() + 10
+        while time.time() < end:
+            copies = [c for c in self.storm_calls()["calls"][before:] if c.get("web") == "copy"]
+            if len(copies) >= count:
+                return copies
+            time.sleep(0.1)
+        self.fail(f"nur {len(copies)} von {count} Kopien")
+
     def test_04_start_loads_beq_then_switches_back(self):
         self.addCleanup(self.stop)
         self.measured()
@@ -181,30 +197,68 @@ class KinoTest(unittest.TestCase):
         self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
         before = len(self.storm_calls()["calls"])
         self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
+        calls = self.storm_calls()["calls"][before:]
+        # Vor dem Start: nur das BEQ-Profil des gewählten Presets („BEQ“ zu „Pure“), dann Preset und Lautstärke.
+        steps = [(c["web"], c["profile"], c["channel"]) if "web" in c else c["tcp"] for c in calls
+                 if "web" in c or c.get("tcp", "").startswith(("ssp.preset.[", "ssp.vol.["))]
+        self.assertEqual(steps[:3], [("copy", 594, 4), ("copy", 594, 5), "ssp.preset.[2]"], steps)
+        self.assertTrue(steps[3].startswith("ssp.vol.["), steps)
+        # Die übrigen BEQ-Profile folgen im Hintergrund, während der Film startet.
+        copies = self.wait_copies(before, 4)
+        self.assertEqual(sorted((c["profile"], c["channel"]) for c in copies), [(591, 4), (591, 5), (594, 4), (594, 5)])
+        calls = self.storm_calls()["calls"][before:]
+        self.assertFalse([c for c in calls if c.get("web") == "switch"], "fremde EQ-Seite geöffnet")
+        self.assertFalse([c for c in calls if c.get("active")], "in ein aktives Profil kopiert")
         storm_now = self.storm_calls()
-        calls = storm_now["calls"][before:]
-        # Beide Sub-Kanäle des Profils „BEQ“ (588) bekommen die Filter, sonst nichts.
-        self.assertEqual(sorted((c["profile"], c["channel"]) for c in calls if "web" in c), [(588, 4), (588, 5)])
-        for ch in (4, 5):
-            bands = storm_now["eqs"][f"588/{ch}"]
-            self.assertEqual([(b["type"], b["frequency"], b["gain"], b["q"]) for b in bands[:2]],
-                             [(21, 22, 1010, 0.9), (23, 60, 945, 1.0)])
-            self.assertTrue(all(b["type"] == 0 for b in bands[2:]))
-        self.assertTrue(all(b["type"] == 0 for k, v in storm_now["eqs"].items() if not k.startswith("588/4")
-                            and not k.startswith("588/5") for b in v))
-        tcp = [c["tcp"] for c in calls if "tcp" in c and c["tcp"].startswith(("ssp.preset.[", "ssp.vol.["))]
-        self.assertIn("ssp.preset.[2]", tcp)                      # BEQ-Preset gewählt
-        self.assertTrue(tcp[-1].startswith("ssp.vol.["), tcp)     # Lautstärke zuletzt
-        self.assertLessEqual(self.storm_calls()["state"]["vol"], -12)
-        self.assertEqual(self.storm_calls()["state"]["preset"], 2)
+        for pid in (594, 591):
+            self.beq_bands_in(storm_now["eqs"], pid)
+        self.assertTrue(all(b["type"] == 0 for k, v in storm_now["eqs"].items()
+                            if k.split("/")[0] not in ("594", "591") for b in v))
+        self.assertLessEqual(storm_now["state"]["vol"], -12)
+        self.assertEqual(storm_now["state"]["preset"], 2)
         self.wait(lambda s: s["active"] and s["active"]["phase"] == "running", what="Film läuft")
+        self.assertEqual(self.state()["settings"]["beqPreset"], "Preset 4")
 
-        # Ein Film ohne BEQ schaltet zurück auf das Preset davor.
+        # Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ desselben Pegels.
         before = len(self.storm_calls()["calls"])
         self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)
         calls = self.storm_calls()["calls"][before:]
-        self.assertFalse(any("web" in c for c in calls))
+        self.assertFalse(any(c.get("web") in ("copy", "switch") for c in calls))
         self.assertEqual(self.storm_calls()["state"]["preset"], 1)
+
+    def test_04b_beq_follows_lfe_level(self):
+        hp = f"http://127.0.0.1:{self.hport}"
+        self.addCleanup(self.call, "/set-preset?id=1", None, hp)
+        self.addCleanup(self.stop)
+        self.wait(lambda s: s["beq"]["status"].startswith("2 Filme"), 30, "BEQ-Katalog")
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Testfilm.mkv", "beq": "d-testfilm"})[0], 200)
+        self.call("/set-preset?id=4", base=hp)                  # von Hand: LFE +5
+        before = len(self.storm_calls()["calls"])
+        self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
+        steps = [(c["web"], c["profile"]) if "web" in c else c["tcp"] for c in self.storm_calls()["calls"][before:]
+                 if "web" in c or c.get("tcp", "").startswith("ssp.preset.[")]
+        self.assertEqual(steps[:3], [("copy", 591), ("copy", 591), "ssp.preset.[5]"], steps)   # BEQ +5
+        self.wait_copies(before, 4)
+        self.assertEqual(self.storm_calls()["state"]["preset"], 5)
+
+        # Nächster Film mit BEQ, während „BEQ +5“ aktiv ist: kurz auf LFE +5, schreiben, zurück.
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Leiser Film.mkv", "beq": "d-tf2"})[0], 200)
+        self.addCleanup(self.call, "/api/demos", {"id": "Movies/Leiser Film.mkv", "beq": "auto"})
+        before = len(self.storm_calls()["calls"])
+        self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)
+        steps = [(c["web"], c["profile"]) if "web" in c else c["tcp"] for c in self.storm_calls()["calls"][before:]
+                 if "web" in c or c.get("tcp", "").startswith("ssp.preset.[")]
+        self.assertEqual(steps[:4], ["ssp.preset.[4]", ("copy", 591), ("copy", 591), "ssp.preset.[5]"], steps)
+        copies = self.wait_copies(before, 4)
+        self.assertEqual(sorted({c["profile"] for c in copies}), [591, 594])
+        calls = self.storm_calls()["calls"][before:]
+        self.assertFalse([c for c in calls if c.get("web") == "switch" or c.get("active")], calls)
+        self.assertEqual(self.storm_calls()["eqs"]["594/4"][0]["frequency"], 18)    # Filter von „Testfilm 2“
+
+        # Ohne BEQ zurück auf LFE +5, nicht auf Pure.
+        self.assertEqual(self.call("/api/demos", {"id": "Movies/Leiser Film.mkv", "beq": "auto"})[0], 200)
+        self.assertEqual(self.call("/api/play", {"id": "Movies/Leiser Film.mkv"})[0], 200)
+        self.assertEqual(self.storm_calls()["state"]["preset"], 4)
 
     def test_05_remote_start_applies_settings(self):
         self.addCleanup(self.stop)
@@ -235,14 +289,24 @@ class KinoTest(unittest.TestCase):
 
     def test_06_settings_validation_and_presets(self):
         s = self.state()
-        self.assertEqual([p["name"] for p in s["storm"]["presets"]] or ["Film", "BEQ", "Musik"],
-                         ["Film", "BEQ", "Musik"])
+        names = ["Pure", "Preset 4", "Musik", "LFE +5", "Preset 1"]
+        self.assertEqual([p["name"] for p in s["storm"]["presets"]] or names, names)
         self.assertEqual(self.call("/api/storm/refresh", {})[0], 200)
-        self.assertEqual([p["name"] for p in self.state()["storm"]["presets"]], ["Film", "BEQ", "Musik"])
-        self.assertEqual(self.call("/api/settings", {"basePreset": "BEQ"})[0], 400)
+        s = self.state()
+        self.assertEqual([p["name"] for p in s["storm"]["presets"]], names)
+        beq = s["storm"]["beq"]["profiles"]
+        self.assertEqual((beq["BEQ"]["preset"], beq["BEQ +5"]["preset"]), ("Preset 4", "Preset 1"))
+        self.assertIn("kein Profil „BEQ +10“", beq["BEQ +10"]["error"])        # fehlt in der Storm: nur gemeldet
+        self.assertEqual((s["settings"]["beqPreset"], s["settings"]["beqPresetFor"]["lfe +5"]), ("Preset 4", "Preset 1"))
+        self.assertEqual(self.call("/api/settings", {"basePreset": "Preset 4"})[0], 400)     # ein BEQ-Preset
         self.assertEqual(self.call("/api/settings", {"baseVolume": 3})[0], 400)
-        self.assertEqual(self.call("/api/settings", {"basePreset": "Film"})[0], 200)
-        self.assertEqual(self.state()["settings"]["basePreset"], "Film")
+        self.assertEqual(self.call("/api/settings", {"beqProfiles": "Pure BEQ"})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"beqProfiles": "Preset 1 = BEQ"})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"beqProfiles": "Pure = BEQ\npure = BEQ +5"})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"beqProfiles": "Pure = BEQ\n\n LFE +5 = BEQ +5 "})[0], 200)
+        self.assertEqual(self.state()["settings"]["beqProfiles"], {"Pure": "BEQ", "LFE +5": "BEQ +5"})
+        self.assertEqual(self.call("/api/settings", {"basePreset": "Pure"})[0], 200)
+        self.assertEqual(self.state()["settings"]["basePreset"], "Pure")
 
     def test_08_beq_safety_checks(self):
         self.addCleanup(self.stop)
@@ -255,22 +319,16 @@ class KinoTest(unittest.TestCase):
             before = len(self.storm_calls()["calls"])
             self.assertEqual(self.call("/api/play", {"id": "Movies/Testfilm.mkv"})[0], 200)
             calls = self.storm_calls()["calls"][before:]
-            self.assertFalse(any("web" in c for c in calls), calls)                 # nichts geschrieben
+            self.assertFalse(any(c.get("web") in ("copy", "switch") for c in calls), calls)   # nichts geschrieben
             self.assertNotEqual(self.storm_calls()["state"]["preset"], 2)           # BEQ-Preset nicht gewählt
             self.assertIn(text, self.state()["notice"]["text"])
 
         # Ein zweites Preset benutzt das BEQ-Profil: nichts schreiben.
         self.call("/share-profile?on=1", base=hp)
         try:
-            start_expect_refusal("gehört nicht allein")
+            start_expect_refusal("gehört nicht genau einem Preset")
         finally:
             self.call("/share-profile?on=0", base=hp)
-        # Jemand hat im BEQ-Profil von Hand ein Band gesetzt: nicht überschreiben.
-        self.call("/hand-edit", base=hp)
-        try:
-            start_expect_refusal("außerhalb der Startzentrale")
-        finally:
-            self.call("/hand-reset", base=hp)
 
     def test_09_beq_automatic(self):
         self.addCleanup(self.stop)

@@ -12,16 +12,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 TCP_PORT, HTTP_PORT = int(sys.argv[1]), int(sys.argv[2])
-PRESETS = {1: "Film", 2: "BEQ", 3: "Musik"}
-state = {"preset": 1, "vol": -30.0, "mute": False}
+# Wie im Kino: Presets ohne BEQ (Pure, LFE +5) und je ein BEQ-Profil dazu, dessen Preset
+# einen beliebigen Namen trägt („Preset 4“, „Preset 1“).
+PRESETS = {1: "Pure", 2: "Preset 4", 3: "Musik", 4: "LFE +5", 5: "Preset 1"}
+state = {"preset": 1, "vol": -30.0, "mute": False, "profile": 583}
 lock = threading.Lock()
 calls = []   # {"tcp": "..."} oder {"web": "...", ...}
 
 # Weboberfläche wie Firmware 4.7r3p1: Profile ("EqList") gehören zu Presets ("PresetList",
 # Feld "eq"); je Profil und Kanal 20 EQ-Bänder; ein gemeinsamer Bearbeitungspuffer.
+# Wie die echte Storm schaltet das Öffnen der EQ-Seite eines Profils dieses Profil aktiv.
 PASSWORD = "geheim"
-PRESET_PROFILE = {1: 583, 2: 588, 3: 590}
-PROFILES = {583: "Pure v4", 588: "BEQ", 590: "Musik"}
+PRESET_PROFILE = {1: 583, 2: 594, 3: 590, 4: 584, 5: 591}
+PROFILES = {583: "Pure v4", 594: "BEQ", 590: "Musik", 584: "LFE +5", 591: "BEQ +5"}
 CHANNELS = {1: "Left Front", 4: "Main Sub / LFE channel", 5: "Main Sub / LFE channel 2"}
 EQS = {}
 _next = [1000]
@@ -65,6 +68,7 @@ def answer(line):
         wanted = int(line[len("ssp.preset.["):-1])
         if wanted in PRESETS:
             state["preset"] = wanted
+            state["profile"] = PRESET_PROFILE[wanted]
         return [f"ssp.preset.[{state['preset']}]"]
     if line.startswith("ssp.vol.[") and line.endswith("]"):
         state["vol"] = float(line[len("ssp.vol.["):-1])
@@ -133,13 +137,15 @@ class Handler(BaseHTTPRequestHandler):
         return bool(m and m.group(1) in web["sessions"])
 
     def g_state(self):
-        presets = {1: "Film", 2: "BEQ", 3: "Musik"}
-        active = PRESET_PROFILE[state["preset"]]
-        plist = [{"id": i, "name": n, "eq": PRESET_PROFILE[i]} for i, n in presets.items()]
+        active = state["profile"]
+        plist = [{"id": i, "name": n, "eq": PRESET_PROFILE[i], "active": int(i == state["preset"])}
+                 for i, n in PRESETS.items()]
         if web["shared_profile"]:
-            plist[2]["eq"] = 588
-        return {"Preset": state["preset"], "ActiveProfile": active,
-                "EqList": [{"id": i, "name": n, "zone_id": 2, "active": int(i == active)} for i, n in PROFILES.items()],
+            plist[2]["eq"] = 594
+        # Wie die echte Storm: "Preset" kann veraltet sein, maßgeblich ist "active" in der Liste.
+        return {"Preset": 428, "ActiveProfile": active,
+                "EqList": [{"id": 1, "name": "Downmix", "zone_id": 1, "active": 1}]
+                + [{"id": i, "name": n, "zone_id": 2, "active": int(i == active)} for i, n in PROFILES.items()],
                 "PresetList": plist}
 
     def do_GET(self):
@@ -158,24 +164,28 @@ class Handler(BaseHTTPRequestHandler):
                     body = "<script>\n    g_state = " + json.dumps(self.g_state()) + ";\n</script>"
                     return self.reply(200, body.encode(), "text/html")
                 pid, ch = int(q["profile"]), int(q["canal"])
+                if pid != state["profile"]:
+                    state["profile"] = pid          # hörbares Umschalten, das die Startzentrale vermeiden muss
+                    calls.append({"web": "switch", "profile": pid})
                 if ch:
                     web["buffer"] = [dict(r) for r in EQS[(pid, ch)]]
                 opts = "".join(f'<option value="{c}">{c} :: {n}</option>' for c, n in CHANNELS.items())
-                return self.reply(200, f"<select>{opts}</select>".encode(), "text/html")
+                copy = "".join(f'<optgroup label="{name}">' + "".join(
+                    f'<option value="{p}-{c}"> {c} : {n} </option>' for c, n in CHANNELS.items()) + "</optgroup>"
+                    for p, name in PROFILES.items())
+                return self.reply(200, f'<select>{opts}</select><select name="copy" multiple="multiple">{copy}'
+                                       f'</select>'.encode(), "text/html")
         if self.path == "/calls":
             with lock:
                 return self.reply(200, json.dumps({"calls": calls, "state": state,
                                                    "eqs": {f"{k[0]}/{k[1]}": v for k, v in EQS.items()}}).encode())
+        if url.path == "/set-preset":     # jemand wählt an der Storm ein Preset
+            with lock:
+                state["preset"] = int(q["id"])
+                state["profile"] = PRESET_PROFILE[state["preset"]]
+            return self.reply(200, b"{}")
         if url.path == "/share-profile":
             web["shared_profile"] = q.get("on") == "1"
-            return self.reply(200, b"{}")
-        if url.path == "/hand-edit":     # jemand ändert ein Band im BEQ-Profil von Hand
-            with lock:
-                EQS[(588, 4)][19].update(type=23, frequency=80, gain=930)
-            return self.reply(200, b"{}")
-        if url.path == "/hand-reset":
-            with lock:
-                EQS[(588, 4)][19].update(type=0, frequency=1000, gain=960)
             return self.reply(200, b"{}")
         if self.path == "/beq/version.txt":
             return self.reply(200, b"v1\n", "text/plain")
@@ -222,6 +232,21 @@ class Handler(BaseHTTPRequestHandler):
                 for pid, ch in sorted({(int(r["zone_profiles_id"]), int(r["channel"])) for r in rows.values()}):
                     calls.append({"web": "saveEqsTmp", "profile": pid, "channel": ch})
                 return self.reply(200, b"0")
+            if form.get("submit") == "copyequalizer":
+                data = {}
+                for k, v in form.items():
+                    m = re.match(r"data\[(\d+)\]\[(\w+)\]$", k)
+                    if m:
+                        data.setdefault(int(m.group(1)), {})[m.group(2)] = v
+                for target in parse_qs(raw).get("copy[]", []):
+                    pid, ch = (int(x) for x in target.split("-"))
+                    for row in EQS[(pid, ch)]:
+                        b = data[row["filternumber"]]
+                        row.update(type=int(b["type"]), frequency=int(b["frequency"]), gain=int(b["gain"]),
+                                   q=round(float(b["q"]), 2), bypass=int(b["bypass"]))
+                    calls.append({"web": "copy", "profile": pid, "channel": ch,
+                                  "active": pid == state["profile"]})
+                return self.reply(200, b"1")
         return self.reply(200, b"0")
 
 

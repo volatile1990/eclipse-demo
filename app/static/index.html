@@ -159,16 +159,17 @@
       <h3>BEQ</h3>
       <p class="hint" id="sBeq"></p>
       <div class="row">
-        <label>BEQ-Preset der Storm<select id="sBeqPreset"></select></label>
+        <label>BEQ-Profil je Preset, eine Zeile „Preset = BEQ-Profil“<textarea id="sBeqProfiles" rows="4" autocomplete="off" spellcheck="false"></textarea></label>
+      </div>
+      <p class="hint" id="sBeqProfilesInfo"></p>
+      <div class="row">
+        <label>BEQ-Profil für alle anderen Presets<input id="sBeqProfile" autocomplete="off"></label>
       </div>
       <div class="row">
-        <label>Preset ohne BEQ<select id="sBasePreset"></select></label>
-      </div>
-      <div class="row">
-        <label>BEQ-Profil der Storm (nur vom BEQ-Preset benutzt)<input id="sBeqProfile" autocomplete="off"></label>
+        <label>Preset für Filme ohne BEQ<select id="sBasePreset"></select></label>
       </div>
       <p class="hint">Jeder Film bekommt automatisch einen passenden Eintrag (Titel auch deutsch, Laufzeit, Tonspur); neue Filme sobald sie im Ordner liegen. Eine Wahl im Bearbeiten-Dialog gilt vorrangig.</p>
-      <p class="hint">Vor einem Film mit BEQ schreibt die Startzentrale dessen Filter in die Sub-Bänder dieses Profils (Dirac/ART bleiben unberührt) und wählt danach das BEQ-Preset. Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ. Andere Profile werden nie verändert.</p>
+      <p class="hint">Vor einem Film mit BEQ schreibt die Startzentrale dessen Filter in die Sub-Bänder des BEQ-Profils, das zum gerade gewählten Preset passt (gleicher LFE-Pegel), und wählt dessen Preset; danach startet der Film. Die übrigen BEQ-Profile bekommen die Filter im Hintergrund, so passt jedes BEQ-Preset zum laufenden Film. Dirac/ART und alle anderen Profile bleiben unberührt. Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.</p>
       <div class="row wrap">
         <button type="button" id="beqRefresh">Katalog jetzt aktualisieren</button>
       </div>

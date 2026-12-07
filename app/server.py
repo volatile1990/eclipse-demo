@@ -63,7 +63,6 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 HA_URL = os.environ.get("HA_URL", "https://homeassistant.home.arpa/dashboard-kino/controller")
 LIBRARY_FILE = os.path.join(DATA, "library.json")
 ANALYSIS_FILE = os.path.join(DATA, "analysis.json")
-BEQ_WRITTEN_FILE = os.path.join(DATA, "beq-written.json")   # was zuletzt in den Sub-Bändern stand
 BEQ_AUTO_FILE = os.path.join(DATA, "beq-auto.json")         # automatische Zuordnung je Film
 
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts", ".mts", ".avi", ".webm", ".iso", ".wmv"}
@@ -75,9 +74,11 @@ DEFAULT_SETTINGS = {
     "volumeOffset": 0.0,       # Persönlicher Ausgleich: kommt auf jede Lautstärke, die die Startzentrale setzt
     "maxVolume": -15.0,        # Höchste Lautstärke, nach dem Ausgleich (nie über STORM_MAX_VOLUME)
     "applyOnRemote": True,     # Einstellungen auch beim Start über die Fernbedienung setzen
-    "beqPreset": "BEQ",        # Storm-Preset, das zum BEQ-Profil gehört
-    "beqProfile": "BEQ",       # Storm-Profil, dessen Sub-Bänder die Filter des Films bekommen
-    "basePreset": "",          # Preset ohne BEQ; leer = das zuletzt benutzte
+    # Preset ohne BEQ → BEQ-Profil mit demselben LFE-Pegel. Ein Film mit BEQ bekommt seine
+    # Filter in die Sub-Bänder aller dieser Profile und startet auf dem Preset des passenden.
+    "beqProfiles": {"Pure": "BEQ", "LFE +5": "BEQ +5", "LFE +10": "BEQ +10", "LFE +15": "BEQ +15"},
+    "beqProfile": "BEQ",       # BEQ-Profil für alle Presets, die oben nicht stehen
+    "basePreset": "",          # Preset für Filme ohne BEQ; leer = das zum BEQ-Profil passende
     "dialnorm": True,          # Dialnorm von Dolby-Spuren in den Pegel einrechnen
 }
 
@@ -144,10 +145,11 @@ def load_library():
     data = load_json(LIBRARY_FILE, {})
     lib = {"order": list(data.get("order") or []), "meta": dict(data.get("meta") or {}),
            "zidooFolder": decode_zidoo_path(data.get("zidooFolder")),
-           "settings": {**DEFAULT_SETTINGS, **(data.get("settings") or {})},
+           "settings": json.loads(json.dumps({**DEFAULT_SETTINGS, **(data.get("settings") or {})})),
            "stormPrevPreset": data.get("stormPrevPreset"),
            "layout": int(data.get("layout") or 1)}
     migrated = False
+    lib["settings"].pop("beqPreset", None)   # früher fest eingestellt; jetzt aus den BEQ-Profilen abgeleitet
     if MIGRATE_PREFIX and lib["layout"] < 2:
         # Früher lag nur der Demo-Ordner im Container; jetzt die ganze Freigabe.
         p = MIGRATE_PREFIX
@@ -178,7 +180,9 @@ generation = 0        # steigt mit jedem Start/Stopp; entwertet ältere Aktionen
 notice = {"id": 0, "text": ""}
 version = 1           # steigt, wenn sich Dateien oder Einstellungen ändern
 folder_search = {"running": False, "last": 0.0, "result": ""}
-storm_state = {"presets": [], "current": None, "checked": 0.0, "error": "", "last": None}
+storm_state = {"presets": [], "current": None, "checked": 0.0, "error": "", "last": None,
+               "beq": {"profiles": {}, "error": "", "checked": 0.0}}
+beq_round = [0]       # steigt mit jedem Einstellen der Storm; entwertet ältere Hintergrund-Kopien
 analysis_state = {"current": None, "error": "", "wake": threading.Event()}
 seen = {"path": None, "at": 0.0}   # zuletzt am Zidoo gesehener Titel (Fernbedienungsstart)
 preparing = {"text": ""}
@@ -652,13 +656,72 @@ def browse(path, via, ftype):
 
 # -------------------------------------------------------------- StormAudio
 
+class Job(threading.Thread):
+    """Führt `fn` nebenher aus; `get()` wartet und liefert das Ergebnis oder wirft StormError."""
+
+    def __init__(self, fn):
+        super().__init__(daemon=True)
+        self.fn, self.result, self.error = fn, None, None
+        self.start()
+
+    def run(self):
+        try:
+            self.result = self.fn()
+        except storm.StormError as e:
+            self.error = e
+        except Exception as e:  # unerwartete Antworten der Storm dürfen den Start nicht abbrechen
+            self.error = storm.StormError(f"Unerwarteter Fehler an der Storm ({e.__class__.__name__}: {e}).")
+
+    def get(self):
+        self.join()
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def beq_web():
+    return bool(catalogue) and bool(STORM_WEB_PASSWORD)
+
+
+def storm_web(writer=False):
+    """Meldet sich an der Weboberfläche an und prüft die BEQ-Profile (schaltet nichts um).
+
+    Mit `writer` öffnet sie zusätzlich die EQ-Seite des aktiven Profils für das „Copy to“.
+    Liefert {"ui", "layout", "profiles", "writer", "writerError"}.
+    """
+    s = settings()
+    ui = storm.WebUI(STORM_WEB_URL, STORM_WEB_PASSWORD)
+    layout = storm.Layout(ui.state())
+    profiles = layout.beq_profiles(s["beqProfiles"], s["beqProfile"], s["basePreset"])
+    with state_lock:
+        storm_state["beq"] = {"profiles": profiles, "error": "", "checked": time.time()}
+    out = {"ui": ui, "layout": layout, "profiles": profiles, "writer": None, "writerError": None}
+    if writer:
+        zones = sorted({p["zone"] for p in profiles.values() if not p["error"]})
+        try:
+            if len(zones) != 1:
+                raise storm.StormError("Die BEQ-Profile liegen nicht in genau einer Zone der Storm.")
+            out["writer"] = storm.BeqWriter(ui, layout, zones[0])
+        except storm.StormError as e:
+            out["writerError"] = e
+    return out
+
+
 def storm_refresh():
-    """Liest die Presets der Storm. Fehler landen im Zustand, nicht als Ausnahme."""
+    """Liest die Presets der Storm (und die BEQ-Profile). Fehler landen im Zustand, nicht als Ausnahme."""
     if not STORM_HOST:
         return
     with storm_lock:
+        web = Job(storm_web) if beq_web() else None
         try:
             plist, current = storm.presets(STORM_HOST, STORM_PORT)
+            if web:
+                try:
+                    # Die TCP-API meldet nach manchen Wechseln ein altes Preset; die Weboberfläche nicht.
+                    current = web.get()["layout"].active_preset() or current
+                except storm.StormError as e:
+                    with state_lock:
+                        storm_state["beq"]["error"] = str(e)
             with state_lock:
                 changed = plist != storm_state["presets"] or current != storm_state["current"]
                 storm_state.update(presets=plist, current=current, error="", checked=time.time())
@@ -669,6 +732,9 @@ def storm_refresh():
     if changed:
         with state_lock:
             bump()
+    elif web:
+        with state_lock:
+            bump()
 
 
 def set_preparing(text):
@@ -676,100 +742,220 @@ def set_preparing(text):
         preparing["text"] = text
 
 
-def write_beq_bands(s, bands):
-    """Schreibt die Bänder ins BEQ-Profil und merkt sich, was danach in der Storm steht."""
-    try:
-        with open(BEQ_WRITTEN_FILE, encoding="utf-8") as f:
-            written = json.load(f)
-    except (OSError, ValueError):
-        written = {}
-    key = s["beqProfile"]
-    mine = written.get(key) or {}
-    try:
-        storm.write_beq(STORM_WEB_URL, STORM_WEB_PASSWORD, s["beqProfile"], s["beqPreset"], bands, mine)
-    finally:
-        written[key] = mine
-        tmp = BEQ_WRITTEN_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(written, f)
-        os.replace(tmp, BEQ_WRITTEN_FILE)
+def _named(mapping, name):
+    """Groß-/Kleinschreibung egal: Wert zu `name` in `mapping` oder None."""
+    for k, v in mapping.items():
+        if k.casefold() == (name or "").casefold():
+            return v
+    return None
+
+
+def beq_profile_for(s, profiles, film_preset, current_name, on_beq):
+    """Welches BEQ-Profil ein Film mit BEQ bekommt.
+
+    Vorrang: das Preset des Films, sonst das gerade aktive BEQ-Profil, sonst das
+    aktive Preset (bzw. das zuletzt benutzte), jeweils über die Zuordnung; was dort
+    nicht steht, bekommt das allgemeine BEQ-Profil.
+    """
+    by_preset = {p["preset"].casefold(): n for n, p in profiles.items() if p["preset"] and not p["error"]}
+    if film_preset:
+        if film_preset.casefold() in by_preset:
+            return by_preset[film_preset.casefold()]
+        return _named(s["beqProfiles"], film_preset) or s["beqProfile"]
+    if on_beq:
+        return on_beq
+    if current_name:
+        return _named(s["beqProfiles"], current_name) or s["beqProfile"]
+    return s["beqProfile"]
+
+
+def base_preset_for(s, profile, ids, beq_ids, prefer_level):
+    """Preset ohne BEQ zum BEQ-Profil `profile` (ID) oder None.
+
+    `prefer_level`: zuerst das Preset mit demselben LFE-Pegel (für ein kurzes Wegschalten),
+    sonst zuerst das eingestellte Preset ohne BEQ.
+    """
+    def ok(pid):
+        return pid if pid is not None and pid in ids.values() and pid not in beq_ids else None
+    fixed = ok(ids.get(s["basePreset"].casefold())) if s["basePreset"] else None
+    prev = ok(library.get("stormPrevPreset"))
+    level = [ok(ids.get(base.casefold())) for base, prof in s["beqProfiles"].items() if prof == profile]
+    level = [pid for pid in level if pid is not None]
+    if prev in level:
+        level = [prev]
+    order = level + [fixed, prev] if prefer_level else [fixed] + level + [prev]
+    return next((pid for pid in order if pid is not None), None)
+
+
+def beq_copy_later(web, bands, round_no, title):
+    """Nach dem Start: dieselben Filter in die übrigen BEQ-Profile (läuft parallel zum Film).
+
+    So passt jedes BEQ-Preset zum laufenden Film, falls von Hand ein anderer LFE-Pegel
+    gewählt wird. Die Profile sind dabei nicht aktiv; umgeschaltet wird nichts.
+    """
+    with storm_lock:
+        if beq_round[0] != round_no:
+            return      # inzwischen wurde ein anderer Film eingestellt
+        try:
+            # Was ist jetzt aktiv? Die Startseite liest das, ohne etwas umzuschalten.
+            page, _ = web["ui"]._open("main-speakers.php")
+            web["ui"].main_page = page
+            layout = storm.Layout(web["ui"].state())
+            writer = web["writer"]
+            zone_active = layout.active_in_zone(next(p["zone"] for p in web["profiles"].values() if p["id"]))
+            todo = [p["id"] for p in web["profiles"].values() if not p["error"] and p["id"] != zone_active]
+            skipped = [n for n, p in web["profiles"].items() if not p["error"] and p["id"] == zone_active
+                       and p["id"] != writer.target]
+            todo = [pid for pid in dict.fromkeys(todo) if pid != writer.target]
+            if zone_active is None or not todo:
+                return
+            writer.active = zone_active
+            writer.write(bands, todo)
+            log(f"BEQ „{title}“ auch in {len(todo)} weitere BEQ-Profile kopiert.")
+            if skipped:
+                set_notice(f"BEQ „{title}“: Das Profil „{skipped[0]}“ war gerade aktiv und hat die Filter "
+                           "nicht bekommen.")
+        except (storm.StormError, StopIteration) as e:
+            set_notice(f"BEQ „{title}“ ist nur im gewählten BEQ-Profil: {e}")
 
 
 def apply_storm(demo):
     """Stellt die Storm für einen Titel ein: BEQ oder Preset, dann Lautstärke.
 
-    Läuft ein Titel ohne BEQ, während das BEQ-Preset aktiv ist, geht es zurück
-    auf das Preset ohne BEQ. Fehler werden als Hinweis gemeldet; der Film startet
-    trotzdem.
+    Ablauf mit möglichst wenig Wartezeit: TCP-Verbindung und Anmeldung an der
+    Weboberfläche laufen gleichzeitig. Vor dem Start bekommt nur das BEQ-Profil,
+    dessen Preset gewählt wird, die Filter des Films; die übrigen BEQ-Profile folgen
+    im Hintergrund, während der Film schon startet. Läuft ein Titel ohne BEQ, während
+    ein BEQ-Preset aktiv ist, geht es zurück auf ein Preset ohne BEQ. Fehler werden
+    als Hinweis gemeldet; der Film startet trotzdem.
     """
     if not STORM_HOST:
         return
     s = settings()
     meta = library["meta"].get(demo["id"], {}) if demo.get("id") else {}
     digest = beq_choice(demo["id"])[0] if demo.get("id") else None
-    preset_name = meta.get("preset") or ""
+    film_preset = meta.get("preset") or ""
     volume = effective_volume(demo)
-    with storm_lock:
+    entry = catalogue.get(digest) if catalogue and digest and digest != "none" else None
+    if digest and digest != "none" and not entry:
+        set_notice(f"„{demo['title']}“: Der BEQ-Eintrag steht nicht mehr im Katalog; ohne BEQ gestartet.")
+    bands = None
+    if entry:
         try:
-            plist, current = storm.presets(STORM_HOST, STORM_PORT)
-            ids = {p["name"].casefold(): p["id"] for p in plist}
-            names = {p["id"]: p["name"] for p in plist}
-            beq_id = ids.get((s["beqPreset"] or "").casefold()) if s["beqPreset"] else None
-            if current is not None and current != beq_id and current != library.get("stormPrevPreset"):
-                with state_lock:
-                    library["stormPrevPreset"] = current
-                    save_library()
-            base_id = ids.get(s["basePreset"].casefold()) if s["basePreset"] else library.get("stormPrevPreset")
-            if base_id not in names:
-                base_id = None
-            target, beq_title = None, ""
-            entry = catalogue.get(digest) if digest and digest != "none" else None
-            if digest and digest != "none" and not entry:
-                set_notice(f"„{demo['title']}“: Der BEQ-Eintrag steht nicht mehr im Katalog; ohne BEQ gestartet.")
-            if entry and beq_id is None:
-                set_notice(f"In der Storm gibt es kein Preset „{s['beqPreset']}“. BEQ nicht geladen.")
-                entry = None
-            if entry:
-                try:
-                    bands = storm.eq_bands(entry)
-                    if current == beq_id:
-                        # Ein aktives Profil schreibt die Startzentrale nicht; erst weg vom BEQ-Preset.
-                        if base_id is None:
-                            raise storm.StormError("Das BEQ-Preset ist aktiv und es ist kein Preset ohne BEQ "
-                                                   "gewählt; BEQ nicht geladen.")
-                        current = storm.apply(STORM_HOST, STORM_PORT, preset_id=base_id)
-                    set_preparing("BEQ-Filter werden in die Storm geladen …")
-                    write_beq_bands(s, bands)
-                    target, beq_title = beq_id, entry["title"]
-                except storm.StormError as e:
-                    # Das BEQ-Profil kann noch die Filter eines anderen Films enthalten: nicht wählen.
-                    set_notice(f"„{demo['title']}“ ohne BEQ gestartet: {e}")
-                    entry = None
-            if entry:
-                pass    # Ziel ist das BEQ-Preset (oben gesetzt)
-            elif preset_name and preset_name.casefold() != (s["beqPreset"] or "").casefold():
-                target = ids.get(preset_name.casefold())
-                if target is None:
-                    set_notice(f"In der Storm gibt es kein Preset „{preset_name}“ mehr.")
-            elif beq_id is not None and current == beq_id:
-                target = base_id
-                if target is None:
-                    set_notice("Das BEQ-Preset ist noch aktiv; unter Einstellungen ein Preset ohne BEQ wählen.")
-            if target is None and volume is None:
-                return
-            set_preparing("StormAudio wird eingestellt …")
-            now = storm.apply(STORM_HOST, STORM_PORT, preset_id=target, volume=volume)
-            with state_lock:
-                storm_state.update(current=now, presets=plist, error="", checked=time.time(), last={
-                    "title": demo.get("title") or "", "preset": names.get(now, ""), "beq": beq_title,
-                    "volume": volume, "at": time.time()})
-                bump()
+            bands = storm.eq_bands(entry)
+            if not STORM_WEB_PASSWORD:
+                raise storm.StormError("Für BEQ fehlt das Expert-Passwort der Storm (STORM_WEB_PASSWORD).")
+        except storm.StormError as e:
+            set_notice(f"„{demo['title']}“ ohne BEQ gestartet: {e}")
+            entry = None
+    later = None
+    with storm_lock:
+        beq_round[0] += 1
+        round_no = beq_round[0]
+        web_job = Job(lambda: storm_web(writer=bool(entry))) if beq_web() else None
+        try:
+            with storm.Session(STORM_HOST, STORM_PORT) as tcp:
+                storm.check_on(tcp)
+                plist, current = storm.read_presets(tcp)
+                ids = {p["name"].casefold(): p["id"] for p in plist}
+                names = {p["id"]: p["name"] for p in plist}
+                web, profiles = None, {}
+                if web_job:
+                    try:
+                        web = web_job.get()
+                        profiles = web["profiles"]
+                        current = web["layout"].active_preset() or current
+                    except storm.StormError as e:
+                        if entry:
+                            set_notice(f"„{demo['title']}“ ohne BEQ gestartet: {e}")
+                            entry = None
+                        with state_lock:
+                            storm_state["beq"]["error"] = str(e)
+                            profiles = storm_state["beq"]["profiles"]   # zuletzt gelesen
+                valid = {n: p for n, p in profiles.items() if not p["error"] and p["preset_id"] in names}
+                beq_ids = {p["preset_id"]: n for n, p in valid.items()}
+                on_beq = beq_ids.get(current)
+                if current in names and not on_beq and current != library.get("stormPrevPreset"):
+                    with state_lock:
+                        library["stormPrevPreset"] = current
+                        save_library()
+                target, beq_title = None, ""
+                if entry:
+                    name = beq_profile_for(s, profiles, film_preset, names.get(current, ""), on_beq)
+                    info = profiles.get(name)
+                    try:
+                        if not info:
+                            raise storm.StormError(f"Das BEQ-Profil „{name}“ ist der Storm nicht bekannt.")
+                        if info["error"]:
+                            raise storm.StormError(info["error"])
+                        if info["preset_id"] not in names:
+                            raise storm.StormError(f"Das Preset „{info['preset']}“ meldet die Storm nicht.")
+                        if web["writerError"]:
+                            raise web["writerError"]
+                        writer = web["writer"]
+                        if writer.active == info["id"]:
+                            # Ein aktives Profil schreibt die Startzentrale nicht: kurz auf das Preset
+                            # ohne BEQ mit demselben LFE-Pegel, nach dem Schreiben zurück.
+                            away = base_preset_for(s, name, ids, beq_ids, prefer_level=True)
+                            if away is None:
+                                raise storm.StormError(f"Das BEQ-Profil „{name}“ ist aktiv und es gibt kein "
+                                                       "Preset ohne BEQ, auf das vorher gewechselt werden kann.")
+                            set_preparing("StormAudio wechselt kurz das Preset …")
+                            current = storm.select(tcp, away)
+                            writer.active = web["layout"].profile_of(away)
+                        set_preparing("BEQ-Filter werden in die Storm geladen …")
+                        writer.write(bands, [info["id"]])
+                        writer.target = info["id"]
+                        target, beq_title = info["preset_id"], entry["title"]
+                    except storm.StormError as e:
+                        # Das BEQ-Profil kann noch die Filter eines anderen Films enthalten: nicht wählen.
+                        set_notice(f"„{demo['title']}“ ohne BEQ gestartet: {e}")
+                        entry = None
+                        on_beq = beq_ids.get(current)
+                if not entry:
+                    if film_preset and film_preset.casefold() not in {names[i].casefold() for i in beq_ids}:
+                        target = ids.get(film_preset.casefold())
+                        if target is None:
+                            set_notice(f"In der Storm gibt es kein Preset „{film_preset}“ mehr.")
+                    elif on_beq:
+                        target = base_preset_for(s, on_beq, ids, beq_ids, prefer_level=False)
+                        if target is None:
+                            set_notice("Ein BEQ-Preset ist noch aktiv; unter Einstellungen ein Preset ohne BEQ "
+                                       "wählen.")
+                if target is not None or volume is not None:
+                    set_preparing("StormAudio wird eingestellt …")
+                    now = storm.select(tcp, preset_id=target, volume=volume)
+                    with state_lock:
+                        storm_state.update(current=now, presets=plist, error="", checked=time.time(), last={
+                            "title": demo.get("title") or "", "preset": names.get(now, ""), "beq": beq_title,
+                            "volume": volume, "at": time.time()})
+                        bump()
+                if entry and target is not None:
+                    later = (web, bands, round_no, entry["title"])
         except storm.StormError as e:
             set_notice(str(e))
             with state_lock:
                 storm_state["error"] = str(e)
         finally:
             set_preparing("")
+    if later:
+        threading.Thread(target=beq_copy_later, args=later, daemon=True).start()
+
+
+def beq_preset_view():
+    """Für die Anzeige: welches BEQ-Preset ein Film mit BEQ jetzt bekäme (und je Preset des Films)."""
+    s = settings()
+    profiles = storm_state["beq"]["profiles"]
+    names = {p["id"]: p["name"] for p in storm_state["presets"]}
+    current = storm_state["current"]
+    beq_ids = {p["preset_id"]: n for n, p in profiles.items() if not p["error"]}
+    def preset(name):
+        p = profiles.get(name)
+        return p["preset"] if p and not p["error"] else ""
+    now = preset(beq_profile_for(s, profiles, "", names.get(current, ""), beq_ids.get(current)))
+    by_film = {p["name"].casefold(): preset(beq_profile_for(s, profiles, p["name"], "", None))
+               for p in storm_state["presets"]}
+    return now, by_film
 
 
 # -------------------------------------------------------------- Wiedergabe
@@ -1350,18 +1536,56 @@ def api_settings(body):
         if not -70 <= v <= STORM_MAX_VOLUME:
             raise ValueError(f"Die höchste Lautstärke muss zwischen -70 und {STORM_MAX_VOLUME:g} dB liegen.")
         s["maxVolume"] = v
-    for key in ("beqPreset", "basePreset", "beqProfile"):
+    for key in ("basePreset", "beqProfile"):
         if key in body:
             s[key] = str(body[key] or "").strip()[:60]
+    if "beqProfiles" in body:
+        s["beqProfiles"] = parse_beq_profiles(body["beqProfiles"])
     if not s["beqProfile"]:
         raise ValueError("Der Name des BEQ-Profils darf nicht leer sein.")
-    if s["beqPreset"] and s["basePreset"] and s["beqPreset"].casefold() == s["basePreset"].casefold():
-        raise ValueError("Das Preset ohne BEQ muss ein anderes sein als das BEQ-Preset.")
+    with state_lock:
+        beq_presets = {p["preset"].casefold() for p in storm_state["beq"]["profiles"].values()
+                       if p["preset"] and not p["error"]}
+    if s["basePreset"] and s["basePreset"].casefold() in beq_presets:
+        raise ValueError(f"„{s['basePreset']}“ ist ein BEQ-Preset; als Preset ohne BEQ ein anderes wählen.")
+    if any(base.casefold() in beq_presets for base in s["beqProfiles"]):
+        raise ValueError("In der Zuordnung steht links ein BEQ-Preset; dort gehören die Presets ohne BEQ hin.")
     s.pop("subCount", None)
     with state_lock:
         library["settings"] = s
         save_library()
         bump()
+    if STORM_HOST and beq_web() and any(k in body for k in ("beqProfiles", "beqProfile", "basePreset")):
+        # Die Prüfung der BEQ-Profile hängt an der Zuordnung: neu lesen (schaltet nichts um).
+        threading.Thread(target=storm_refresh, daemon=True).start()
+
+
+def parse_beq_profiles(value):
+    """„Pure = BEQ“ je Zeile (oder ein Objekt) → {Preset ohne BEQ: BEQ-Profil}."""
+    if isinstance(value, dict):
+        pairs = list(value.items())
+    elif isinstance(value, str):
+        pairs = []
+        for n, line in enumerate(value.splitlines(), 1):
+            if not line.strip():
+                continue
+            base, sep, prof = line.partition("=")
+            if not sep:
+                raise ValueError(f"Zeile {n}: bitte „Preset = BEQ-Profil“ schreiben.")
+            pairs.append((base, prof))
+    else:
+        raise ValueError("Die BEQ-Profile fehlen.")
+    out = {}
+    for base, prof in pairs:
+        base, prof = str(base or "").strip()[:60], str(prof or "").strip()[:60]
+        if not base or not prof:
+            raise ValueError("In der Zuordnung fehlt ein Preset- oder Profilname.")
+        if _named(out, base) is not None:
+            raise ValueError(f"Das Preset „{base}“ steht zweimal in der Zuordnung.")
+        out[base] = prof
+    if len(out) > 12:
+        raise ValueError("Höchstens 12 Zeilen in der Zuordnung.")
+    return out
 
 
 def api_beq_search(query):
@@ -1479,6 +1703,14 @@ def playing_view():
     return view
 
 
+def settings_view():
+    """Einstellungen für die Oberfläche; `beqPreset` ist abgeleitet (das BEQ-Preset, das ein Film
+    mit BEQ jetzt bekäme), `beqPresetFor` dasselbe je Preset, das ein Film fest eingestellt hat."""
+    out = json.loads(json.dumps(settings()))
+    out["beqPreset"], out["beqPresetFor"] = beq_preset_view()
+    return out
+
+
 def public_state():
     with state_lock:
         a = active
@@ -1493,7 +1725,7 @@ def public_state():
             "storm": {"configured": bool(STORM_HOST), "maxVolume": max_volume(), "hardMax": STORM_MAX_VOLUME,
                       "presets": storm_state["presets"], "current": storm_state["current"],
                       "error": storm_state["error"], "checked": storm_state["checked"],
-                      "last": storm_state["last"]},
+                      "last": storm_state["last"], "beq": storm_state["beq"]},
             "beq": {"enabled": bool(catalogue),
                     "status": catalogue.status if catalogue else "",
                     "loadedAt": catalogue.loaded_at if catalogue else 0,
@@ -1503,7 +1735,7 @@ def public_state():
                          "total": sum(1 for f in files if f["kind"] == "video" or f["section"] == "film"),
                          "current": analysis_state["current"], "calibration": calibrated,
                          "reference": None if model is None else round(model, 1)},
-            "settings": dict(settings()),
+            "settings": settings_view(),
             "sections": [{"label": l, "kind": k} for l, _, k in SECTIONS],
             "media": {"ok": media_ok, "label": FOLDER_LABEL},
             "haUrl": HA_URL,

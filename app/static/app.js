@@ -545,10 +545,11 @@ function startFacts(d) {
   if (storm) {
     const s = state.settings;
     let preset = 'wie gerade eingestellt';
-    if (beq && s.beqPreset) preset = s.beqPreset;
+    const beqPreset = beq && ((d.preset && (s.beqPresetFor || {})[d.preset.toLowerCase()]) || s.beqPreset);
+    if (beq) preset = beqPreset || 'BEQ-Preset nicht gefunden (siehe Einstellungen)';
     else if (d.preset) preset = d.preset;
     else if (beqOn() && s.beqPreset)
-      preset = 'unverändert; ist BEQ aktiv, zurück auf ' + (s.basePreset ? '„' + s.basePreset + '“' : 'das vorige Preset');
+      preset = 'unverändert; ist BEQ aktiv, zurück auf ' + (s.basePreset ? '„' + s.basePreset + '“' : 'das passende Preset ohne BEQ');
     facts.push(['Preset', preset]);
     let vol = 'unverändert';
     if (d.volumeEffective != null) {
@@ -636,9 +637,17 @@ function fillSettings() {
       + (state.beq.names ? ' ' + state.beq.names[0].toUpperCase() + state.beq.names.slice(1) + '.' : '')
       + (au ? ' Automatisch zugeordnet: ' + au.matched + ' von ' + au.films + ' Filmen'
         + (au.checked < au.films || au.running ? ' (läuft noch, ' + au.checked + ' geprüft)' : '') + '.' : '');
-    if (document.activeElement !== $('sBeqPreset')) presetOptions($('sBeqPreset'), s.beqPreset, 'Kein BEQ-Preset');
-    if (document.activeElement !== $('sBasePreset')) presetOptions($('sBasePreset'), s.basePreset, 'Das zuletzt benutzte');
+    if (document.activeElement !== $('sBeqProfiles'))
+      $('sBeqProfiles').value = Object.entries(s.beqProfiles || {}).map(([k, v]) => k + ' = ' + v).join('
+');
+    if (document.activeElement !== $('sBasePreset')) presetOptions($('sBasePreset'), s.basePreset, 'Das zum BEQ-Profil passende');
     if (document.activeElement !== $('sBeqProfile')) $('sBeqProfile').value = s.beqProfile;
+    const bq = state.storm.beq || { profiles: {} };
+    const found = Object.entries(bq.profiles || {}).map(([name, p]) =>
+      p.error ? p.error : '„' + name + '“ gehört zum Preset „' + p.preset + '“.');
+    $('sBeqProfilesInfo').textContent = bq.error ? bq.error
+      : found.length ? found.join(' ') + (s.beqPreset ? ' Ein Film mit BEQ startet gerade auf „' + s.beqPreset + '“.' : '')
+      : 'Die BEQ-Profile werden gelesen, sobald die Storm an ist.';
   }
 }
 const saveSetting = (key, read) => act(async () => {
@@ -652,7 +661,7 @@ const dBInput = id => () => Number($(id).value.trim().replace(',', '.').replace(
 $('sBaseVolume').onchange = saveSetting('baseVolume', dBInput('sBaseVolume'));
 $('sVolumeOffset').onchange = saveSetting('volumeOffset', dBInput('sVolumeOffset'));
 $('sMaxVolume').onchange = saveSetting('maxVolume', dBInput('sMaxVolume'));
-$('sBeqPreset').onchange = saveSetting('beqPreset', () => $('sBeqPreset').value);
+$('sBeqProfiles').onchange = saveSetting('beqProfiles', () => $('sBeqProfiles').value);
 $('sBasePreset').onchange = saveSetting('basePreset', () => $('sBasePreset').value);
 $('sBeqProfile').onchange = saveSetting('beqProfile', () => $('sBeqProfile').value);
 $('stormRefresh').onclick = act(async () => {

@@ -93,25 +93,46 @@ sobald sie im Ordner liegen, allen erneut, wenn der Katalog sich ändert
 Im Bearbeiten-Dialog lässt sich die Zuordnung überstimmen (anderer Eintrag
 oder „Kein BEQ“); „Automatisch“ gibt sie wieder frei.
 
-Ablauf beim Start eines Films mit BEQ:
+Für jeden LFE-Pegel gibt es ein eigenes BEQ-Profil (Zuordnung unter
+Einstellungen → BEQ, Standard: `Pure = BEQ`, `LFE +5 = BEQ +5`,
+`LFE +10 = BEQ +10`, `LFE +15 = BEQ +15`; alle anderen Presets bekommen das
+Profil **BEQ**). Welches Preset zu einem BEQ-Profil gehört, liest die
+Startzentrale aus der Storm; sein Name ist egal.
 
-1. Ist gerade das BEQ-Preset aktiv, wechselt die Storm kurz auf das Preset
-   ohne BEQ.
-2. Die Filter des Films gehen über die Weboberfläche der Storm (Expert Setup →
-   Equalizer) in die 20 Parametrik-Bänder der Sub-Kanäle des Profils **BEQ**;
-   übrige Bänder werden ausgeschaltet. Dirac/ART (eigene Tabelle der Storm)
-   und alle anderen Profile bleiben unberührt. Jedes Band wird nach dem
-   Speichern zurückgelesen.
-3. Die Storm wählt das BEQ-Preset, danach die Lautstärke.
+Ablauf beim Start eines Films mit BEQ (möglichst ohne Wartezeit):
 
-Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ.
+1. Gleichzeitig: TCP-Verbindung zur Storm (Presets) und Anmeldung an ihrer
+   Weboberfläche (Profile, „Copy to“ auf der EQ-Seite des **aktiven** Profils).
+2. Das BEQ-Profil richtet sich nach dem Preset des Films, sonst nach dem
+   gerade aktiven Preset: unter „LFE +10“ also „BEQ +10“; läuft schon ein
+   BEQ-Preset, bleibt dessen Pegel.
+3. Ist genau dieses BEQ-Profil aktiv, wechselt die Storm kurz auf das Preset
+   ohne BEQ mit demselben Pegel.
+4. Die Filter des Films gehen per „Copy to“ in die 20 Parametrik-Bänder der
+   Sub-Kanäle dieses einen Profils; übrige Bänder werden ausgeschaltet.
+5. Die Storm wählt dessen Preset, danach die Lautstärke; dann startet der Film.
+6. Im Hintergrund, während der Film schon startet, bekommen die übrigen
+   BEQ-Profile dieselben Filter. So passt jedes BEQ-Preset zum laufenden Film,
+   falls von Hand ein anderer LFE-Pegel gewählt wird.
 
-Schutz: Die Startzentrale schreibt nur, wenn das Profil genau einmal existiert,
-ausschließlich vom BEQ-Preset benutzt wird und nicht aktiv ist, und nur, wenn
-die Sub-Bänder leer sind oder genau dem entsprechen, was sie zuletzt selbst
-geschrieben hat (`/srv/eclipse-demo/data/beq-written.json`). Hat jemand die
-Bänder von Hand geändert, startet der Film ohne BEQ mit einem Hinweis. Filter
-mit mehr als ±18 dB (Grenze der Storm) lehnt sie pro Film ab.
+Ein Film ohne BEQ schaltet zurück auf das Preset ohne BEQ (eingestellt, sonst
+das mit demselben Pegel, sonst das zuletzt benutzte).
+
+Wichtig: Die EQ-Seite eines Profils (`equalizer.php?profile=…`) schaltet die
+Storm beim Öffnen hörbar auf dieses Profil um. Die Startzentrale öffnet nur die
+Seite des aktiven Profils und schreibt andere Profile ausschließlich per
+„Copy to“ (`copyequalizer`); das schaltet nichts um. Dirac/ART (eigene Tabelle
+der Storm) und alle Profile, die nicht in der Zuordnung stehen, bleiben
+unberührt.
+
+Schutz: Die Startzentrale schreibt nur in ein BEQ-Profil, das genau einmal
+existiert, von genau einem Preset benutzt wird, nie in ein Profil eines
+Presets ohne BEQ und nie in das gerade aktive Profil. Fehlt ein BEQ-Profil,
+steht das unter Einstellungen; die übrigen funktionieren trotzdem. Filter mit
+mehr als ±18 dB (Grenze der Storm) lehnt sie pro Film ab. Die Bänder werden
+nicht zurückgelesen (das ginge nur über die EQ-Seite und würde umschalten);
+die Storm bestätigt das Kopieren mit `1`. Von Hand geänderte Sub-Bänder der
+BEQ-Profile überschreibt der nächste Film mit BEQ.
 
 Warum nicht der MSO-Import (`/mso.php`, wie bei ezBEQ)? Er kopiert bei jedem
 Import das Profil in ein neues (`BEQ-1`, `BEQ-2`, …); ein festes Profil füllt
@@ -120,18 +141,19 @@ EQ setzen.
 
 **Einmalig einrichten:**
 
-1. Storm (Weboberfläche `http://192.168.1.163`): Preset **BEQ** mit eigenem
-   Profil **BEQ** anlegen, als Kopie des üblichen Film-Presets (hier „Pure“).
-   Die Sub-Bänder des Profils BEQ leer lassen.
+1. Storm (Weboberfläche `http://192.168.1.163`): je LFE-Pegel ein Preset mit
+   eigenem Profil anlegen (**BEQ**, **BEQ +5**, **BEQ +10**, **BEQ +15**),
+   jeweils als Kopie des Presets ohne BEQ mit demselben Pegel. Die Sub-Bänder
+   dieser Profile leer lassen.
 2. Heimserver: das Expert-Passwort der Storm in
    `/srv/eclipse-demo/secrets.env` eintragen (root:root, 0600):
    `STORM_WEB_PASSWORD=…`, dann den Container neu starten. Ohne diese Datei
    läuft alles außer BEQ.
-3. Startzentrale → Einstellungen → BEQ: **BEQ-Preset**, **Preset ohne BEQ**
-   und das **BEQ-Profil** wählen.
-4. Prüfen: einen Film mit BEQ starten und in der Weboberfläche nachsehen, ob
-   die Sub-Kanäle des Profils BEQ die Filter des Films enthalten und Dirac
-   unverändert ist.
+3. Startzentrale → Einstellungen → BEQ: die Zuordnung „Preset = BEQ-Profil“
+   prüfen; darunter steht, welches Preset zu welchem BEQ-Profil gehört.
+4. Prüfen: einen Film mit BEQ starten. Erst nach dem Film (die EQ-Seite schaltet
+   um!) in der Weboberfläche nachsehen, ob die Sub-Kanäle der BEQ-Profile die
+   Filter enthalten und Dirac unverändert ist.
 
 ## Aufbau auf dem Heimserver
 
