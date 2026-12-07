@@ -26,6 +26,14 @@ gibt, BEQ (Bass-EQ aus dem Katalog von beqcatalogue/ezBEQ).
   Dateien des Ordners in der eingestellten Reihenfolge, dann die Unterordner
   alphabetisch.
 - **Im Titel spulen** über die Zeitleiste oder mit **−10 s**/**+10 s**.
+- **Fernsteuerung für Luma:** `/api/state` nennt beim laufenden Video Zeichen
+  (`playing.token`), Ton- und Untertitelspuren (`playing.tracks`) und die gewählten
+  (`playing.audio`/`playing.subtitle`). `POST /api/track {kind, index, token}`
+  wechselt die Spur, `POST /api/key {key}` sendet eine Taste (`up down left right ok
+  back info menu rewind forward`), `/api/seek` nimmt Sprünge bis sechs Stunden.
+  `GET /api/volume` liest die Lautstärke der Storm, `POST /api/volume {step: ±1}`
+  ändert sie um 1 dB (nie über die höchste Lautstärke), `{mute: true|false}` schaltet
+  stumm.
 - **Fernbedienung hat Vorrang.** Startet jemand am Zidoo etwas anderes, mischt
   sich die Startzentrale nicht in die Wiedergabe ein. Ist „Auch beim Start
   über die Fernbedienung des Zidoo einstellen“ an, stellt sie aber die Storm

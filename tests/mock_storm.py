@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 TCP_PORT, HTTP_PORT = int(sys.argv[1]), int(sys.argv[2])
 PRESETS = {1: "Film", 2: "BEQ", 3: "Musik"}
-state = {"preset": 1, "vol": -30.0}
+state = {"preset": 1, "vol": -30.0, "mute": False}
 lock = threading.Lock()
 calls = []   # {"tcp": "..."} oder {"web": "...", ...}
 
@@ -69,6 +69,11 @@ def answer(line):
     if line.startswith("ssp.vol.[") and line.endswith("]"):
         state["vol"] = float(line[len("ssp.vol.["):-1])
         return [f"ssp.vol.[{state['vol']:.1f}]"]
+    if line == "ssp.vol":
+        return [f"ssp.vol.[{state['vol']:.1f}]"]
+    if line in ("ssp.mute.on", "ssp.mute.off"):
+        state["mute"] = line == "ssp.mute.on"
+        return [line]
     return ["error"]
 
 
@@ -76,7 +81,7 @@ def client(conn):
     with conn:
         with lock:
             initial = ["ssp.power.on", "ssp.procstate.[2]", f"ssp.preset.[{state['preset']}]",
-                       f"ssp.vol.[{state['vol']:.1f}]", "ssp.mute.off"]
+                       f"ssp.vol.[{state['vol']:.1f}]", "ssp.mute." + ("on" if state["mute"] else "off")]
         conn.sendall(("\n".join(initial) + "\n").encode())
         buf = b""
         while True:

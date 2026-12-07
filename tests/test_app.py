@@ -301,5 +301,45 @@ class EclipseDemoTest(unittest.TestCase):
         self.assertFalse(any(c["path"].endswith("/seekTo") for c in self.zcalls()[before:]))
 
 
+    def test_14_tracks_keys_and_long_jumps(self):
+        self.addCleanup(self.stop)
+        path = FOLDER + "/02_Zweite_Szene.mp4"
+        self.remote_open(path)
+        s = self.wait(lambda s: s["playing"] and s["playing"].get("tracks") and s.get("seek"))
+        playing = s["playing"]
+        self.assertEqual((playing["audio"], playing["subtitle"]), (0, 1))
+        self.assertEqual(playing["tracks"]["subtitle"][0], {"index": 0, "title": "Aus"})
+        self.assertEqual([t["index"] for t in playing["tracks"]["audio"]], [0, 1])
+        token = playing["token"]
+        self.call("/api/pause", {})
+        self.wait(lambda s: s["playing"] and s["playing"]["state"] == "paused")
+
+        code, body, _ = self.call("/api/track", {"kind": "audio", "index": 1, "token": token})
+        self.assertEqual((code, body), (200, {"kind": "audio", "index": 1}))
+        self.assertEqual(self.call("/api/track", {"kind": "subtitle", "index": 0, "token": token})[0], 200)
+        self.wait(lambda s: s["playing"]["audio"] == 1 and s["playing"]["subtitle"] == 0, what="Spurwechsel")
+        before = len(self.zcalls())
+        for invalid in ({"kind": "audio", "index": 7, "token": token}, {"kind": "video", "index": 0, "token": token},
+                        {"kind": "audio", "index": True, "token": token}, {"kind": "audio", "index": 0}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.call("/api/track", invalid)[0], 400)
+        self.assertEqual(self.call("/api/track", {"kind": "audio", "index": 0, "token": "alt"})[0], 409)
+        self.assertFalse(any(c["path"].startswith("/ZidooVideoPlay/set") for c in self.zcalls()[before:]))
+
+        self.assertEqual(self.call("/api/key", {"key": "ok"})[0], 200)
+        self.assertEqual(self.call("/api/key", {"key": "rewind"})[0], 200)
+        self.assertEqual(self.call("/api/key", {"key": "home"})[0], 400)
+        keys = [c["query"]["key"] for c in self.zcalls()[before:] if c["path"].endswith("/sendkey")]
+        self.assertEqual(keys, ["Key.Ok", "Key.MediaBackward"])
+
+        seek = s["seek"]["token"]
+        self.assertEqual(self.seek(seek, positionMs=10_000), 10_000)
+        self.assertEqual(self.seek(seek, offsetMs=30_000), 40_000)
+        self.assertEqual(self.seek(seek, offsetMs=300_000), 120_000)
+        self.assertEqual(self.seek(seek, offsetMs=-15_000), 105_000)
+        self.assertEqual(self.call("/api/seek", {"token": seek, "offsetMs": 0})[0], 400)
+        self.assertEqual(self.call("/api/seek", {"token": seek, "offsetMs": 7 * 3600 * 1000})[0], 400)
+
+
 if __name__ == "__main__":
     unittest.main()

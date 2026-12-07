@@ -24,7 +24,13 @@ DURATION = 120_000   # jede Datei dauert 2 Minuten
 SPEED = 10           # Zeitraffer: 10 s Film pro echter Sekunde
 
 lock = threading.Lock()
-player = {"path": None, "pos": 0.0, "playing": False, "switching": False, "t": time.time()}
+player = {"path": None, "pos": 0.0, "playing": False, "switching": False, "t": time.time(), "audio": 0, "subtitle": 1}
+# Wie der Z3000 PRO: beide Listen stehen unter "subtitles", Untertitel 0 ist "Off".
+AUDIO = [{"title": "Deutsch Dolby Digital Plus 7.1 48,0KHz", "isClose": False, "index": 0},
+         {"title": "Englisch Dolby TrueHD 7.1 48,0KHz", "isClose": False, "index": 1}]
+SUBTITLES = [{"title": "Off", "isClose": True, "index": 0},
+             {"title": "German(Deutsch Forced)-Forced  Internal SRT", "isClose": False, "index": 1},
+             {"title": "English(English SDH) PGS", "isClose": False, "index": 2}]
 calls = []
 
 
@@ -86,6 +92,8 @@ class Handler(BaseHTTPRequestHandler):
                     out["video"] = {"status": 1 if player["playing"] else 2,
                                     "title": player["path"].rsplit("/", 1)[-1], "path": player["path"],
                                     "duration": DURATION, "currentPosition": int(player["pos"])}
+                    out["audio"] = {"index": player["audio"], "information": AUDIO[player["audio"]]["title"]}
+                    out["subtitle"] = {"index": player["subtitle"], "information": SUBTITLES[player["subtitle"]]["title"]}
                 else:
                     out = {"status": 806}
             elif p == "/ZidooMusicControl/v2/getState":
@@ -96,6 +104,18 @@ class Handler(BaseHTTPRequestHandler):
                            "position": int(player["pos"]), "duration": DURATION}
                 else:
                     out = {"state": 0}
+            elif p in ("/ZidooVideoPlay/getAudioList", "/ZidooVideoPlay/getSubtitleList"):
+                if player["path"] and not music:
+                    rows = AUDIO if p.endswith("AudioList") else SUBTITLES
+                    out.update(size=len(rows), subtitles=rows)
+                else:
+                    out = {"status": 806}
+            elif p in ("/ZidooVideoPlay/setAudio", "/ZidooVideoPlay/setSubtitle"):
+                rows, kind = (AUDIO, "audio") if p.endswith("Audio") else (SUBTITLES, "subtitle")
+                if player["path"] and not music and 0 <= int(q["index"]) < len(rows):
+                    player[kind] = int(q["index"])
+                else:
+                    out = {"status": 806}
             elif p == "/ZidooFileControl/getDevices":
                 out["devices"] = [{"name": "Intern", "path": "/storage/emulated/0", "type": 1000},
                                   {"name": "SMB", "path": SMB_DEVICE, "type": 1005}]

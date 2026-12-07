@@ -136,6 +136,50 @@ def apply(host, port, preset_id=None, volume=None):
         return current
 
 
+VOLUME_NOW = re.compile(r"^ssp\.vol\.\[(-?\d+(?:\.\d+)?)\]")
+MUTE_NOW = re.compile(r"^ssp\.mute\.(on|off)$")
+
+
+def _level(lines):
+    volume = muted = None
+    for line in lines:
+        m = VOLUME_NOW.match(line)
+        if m:
+            volume = float(m.group(1))
+        m = MUTE_NOW.match(line)
+        if m:
+            muted = m.group(1) == "on"
+    return volume, muted
+
+
+def level(host, port=23, step=None, mute=None, maximum=None):
+    """Liest Lautstärke und Stummschaltung; `step` ändert die Lautstärke um so viele dB
+    (nie über `maximum`), `mute` schaltet stumm oder wieder laut. Gibt (dB, stumm) zurück."""
+    with Session(host, port) as s:
+        _ensure_on(s)
+        volume, muted = _level(s.lines)
+        if volume is None:
+            s.command("ssp.vol", lambda l: VOLUME_NOW.match(l) is not None, 2.0)
+            volume, muted = _level(s.lines)
+        if volume is None:
+            raise StormError("StormAudio meldet keine Lautstärke.")
+        if step:
+            wanted = round(volume + float(step), 1)
+            if maximum is not None and step > 0:
+                wanted = min(wanted, max(volume, float(maximum)))
+            if wanted != volume:
+                line = s.command(f"ssp.vol.[{wanted:.1f}]", lambda l: VOLUME_NOW.match(l) is not None, 2.0)
+                if not line:
+                    raise StormError("StormAudio hat die Lautstärke nicht bestätigt.")
+                volume = float(VOLUME_NOW.match(line).group(1))
+        if mute is not None and mute != muted:
+            line = s.command("ssp.mute." + ("on" if mute else "off"), lambda l: MUTE_NOW.match(l) is not None, 2.0)
+            if not line:
+                raise StormError("StormAudio hat die Stummschaltung nicht bestätigt.")
+            muted = MUTE_NOW.match(line).group(1) == "on"
+        return volume, bool(muted)
+
+
 # ------------------------------------------------------- BEQ über die Weboberfläche
 #
 # Die Storm speichert pro Profil und Kanal 20 Parametrik-Bänder (Tabelle "eqs").

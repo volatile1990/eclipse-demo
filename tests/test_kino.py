@@ -329,5 +329,25 @@ class KinoTest(unittest.TestCase):
         self.assertEqual((s["active"]["id"], s["active"]["count"]), ("Demos/Preview/Szene.mkv", 1))
 
 
+    def test_11_volume_steps_and_mute(self):
+        self.addCleanup(self.stop)
+        self.addCleanup(self.call, "/api/settings", {"volumeOffset": 0, "maxVolume": -15})
+        self.assertEqual(self.call("/api/settings", {"volumeOffset": 0, "maxVolume": -29})[0], 200)
+        self.assertEqual(self.call("/api/play", {"id": "Demos/Preview/Szene.mkv"})[0], 200)
+        self.assertEqual(self.storm_calls()["state"]["vol"], -30)
+        self.assertEqual(self.call("/api/volume"), (200, {"volume": -30.0, "muted": False, "max": -29.0}))
+        self.assertEqual(self.call("/api/volume", {"step": 1})[1]["volume"], -29.0)
+        # Nie über die höchste Lautstärke; leiser geht immer.
+        self.assertEqual(self.call("/api/volume", {"step": 1})[1]["volume"], -29.0)
+        self.assertEqual(self.call("/api/volume", {"step": -1})[1]["volume"], -30.0)
+        self.assertEqual(self.call("/api/volume", {"mute": True})[1], {"volume": -30.0, "muted": True, "max": -29.0})
+        self.assertTrue(self.storm_calls()["state"]["mute"])
+        self.assertEqual(self.call("/api/volume", {"mute": False})[1]["muted"], False)
+        for invalid in ({}, {"step": 2}, {"step": True}, {"mute": 1}, {"step": 1, "mute": True}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.call("/api/volume", invalid)[0], 400)
+        self.assertEqual(self.storm_calls()["state"]["vol"], -30)
+
+
 if __name__ == "__main__":
     unittest.main()

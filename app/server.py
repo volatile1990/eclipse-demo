@@ -170,6 +170,7 @@ state_lock = threading.RLock()
 command_lock = threading.RLock()
 storm_lock = threading.Lock()
 status = {"online": False, "np": None, "model": "", "generation": 0, "token": None}
+tracks = {"path": None, "ok": False, "at": 0.0, "audio": [], "subtitle": []}   # Spuren des laufenden Videos
 files = []            # gescannte Dateien: {"id", "kind", "folder", "section"}
 media_ok = True
 active = None         # laufende, von hier gestartete Demo
@@ -447,10 +448,14 @@ def now_playing():
         raise PlaybackChanged("Der Zidoo wechselt gerade den Titel.")
     video = v.get("video")
     if v.get("status") == 200 and isinstance(video, dict):
+        def chosen(key):
+            value = v.get(key)
+            return value.get("index") if isinstance(value, dict) and type(value.get("index")) is int else None
         return {"kind": "video", "state": "playing" if video.get("status") == 1 else "paused",
                 "title": video.get("title") or "", "path": playing_path(video.get("path")),
                 "position": int(video.get("currentPosition") or 0),
-                "duration": int(video.get("duration") or 0)}
+                "duration": int(video.get("duration") or 0),
+                "audio": chosen("audio"), "subtitle": chosen("subtitle")}
     try:
         m = zidoo_get("ZidooMusicControl/v2/getState")
     except ZidooError:
@@ -465,6 +470,44 @@ def now_playing():
 
 def zidoo_key(key):
     zidoo_get("ZidooControlCenter/RemoteControl/sendkey?key=" + quote(key))
+
+
+# Tasten, die Luma und andere Fernbedienungen senden dürfen (Name → Taste des Zidoo).
+REMOTE_KEYS = {"up": "Key.Up", "down": "Key.Down", "left": "Key.Left", "right": "Key.Right",
+               "ok": "Key.Ok", "back": "Key.Back", "info": "Key.Info", "menu": "Key.PopMenu",
+               "rewind": "Key.MediaBackward", "forward": "Key.MediaForward"}
+TRACK_KINDS = {"audio": ("getAudioList", "setAudio"), "subtitle": ("getSubtitleList", "setSubtitle")}
+
+
+def track_list(kind):
+    """Ton- oder Untertitelspuren des laufenden Videos: [{"index", "title"}]."""
+    res = zidoo_get("ZidooVideoPlay/" + TRACK_KINDS[kind][0], timeout=4)
+    if res.get("status") != 200:
+        raise ZidooError("Der Zidoo hat die Spuren nicht geliefert.")
+    found = []
+    for entry in res.get("subtitles") or []:     # auch die Tonspuren stehen unter "subtitles"
+        if not isinstance(entry, dict) or type(entry.get("index")) is not int:
+            continue
+        title = "Aus" if entry.get("isClose") else str(entry.get("title") or "").strip()
+        found.append({"index": entry["index"], "title": title[:200] or f"Spur {entry['index'] + 1}"})
+    return found[:64]
+
+
+def load_tracks(np):
+    """Liest die Spurlisten einmal je Titel; schlägt das fehl, frühestens 10 s später erneut."""
+    path = np["path"] if np and np["kind"] == "video" else None
+    with state_lock:
+        if tracks["path"] == path and (tracks["ok"] or time.time() - tracks["at"] < 10):
+            return
+    found, ok = {"audio": [], "subtitle": []}, bool(path)
+    if path:
+        try:
+            for kind in TRACK_KINDS:
+                found[kind] = track_list(kind)
+        except ZidooError:
+            ok = False
+    with state_lock:
+        tracks.update(path=path, ok=ok, at=time.time(), **found)
 
 
 def zidoo_seek(kind, ms):
@@ -808,8 +851,8 @@ def api_seek(body):
     value = body.get("offsetMs" if relative else "positionMs")
     if (relative and "positionMs" in body) or type(value) is not int:
         raise ValueError("Eine Spulposition oder einen Zeitsprung in Millisekunden angeben.")
-    if relative and value not in (-10000, 10000):
-        raise ValueError("Ein Zeitsprung beträgt 10 Sekunden.")
+    if relative and (value == 0 or abs(value) > 6 * 3600 * 1000):
+        raise ValueError("Ein Zeitsprung liegt zwischen 1 ms und 6 Stunden.")
     with command_lock:
         # Auch vor dem nächsten Takt kann die Fernbedienung schon einen anderen Titel spielen.
         with state_lock:
@@ -839,6 +882,73 @@ def api_seek(body):
             if active:
                 active["lastPos"], active["lastDur"] = target, np["duration"]
         return {"positionMs": target}
+
+
+def current_video(token):
+    """Liest frisch, was läuft; nur das Video mit genau diesem Zeichen darf gesteuert werden."""
+    try:
+        np = now_playing()
+    except PlaybackChanged:
+        with state_lock:
+            publish_playing(None, True)
+        raise
+    except ZidooError:
+        with state_lock:
+            publish_playing(None, False)
+        raise
+    with state_lock:
+        publish_playing(np, True)
+        if not np or np["kind"] != "video" or status["generation"] != generation or status["token"] != token:
+            raise PlaybackChanged("Die Wiedergabe hat sich geändert. Bitte erneut wählen.")
+    return np
+
+
+def api_track(body):
+    kind, index = body.get("kind"), body.get("index")
+    if kind not in TRACK_KINDS or type(index) is not int or type(body.get("token")) is not str:
+        raise ValueError("Spurart, Spurnummer und Zeichen der Wiedergabe angeben.")
+    with command_lock:
+        np = current_video(body["token"])
+        load_tracks(np)
+        with state_lock:
+            known = tracks["path"] == np["path"] and any(t["index"] == index for t in tracks[kind])
+        if not known:
+            raise ValueError("Diese Spur gibt es im laufenden Titel nicht.")
+        res = zidoo_get(f"ZidooVideoPlay/{TRACK_KINDS[kind][1]}?index={index}", timeout=4)
+        if res.get("status") != 200:
+            raise ZidooError("Der Zidoo hat die " + ("Tonspur" if kind == "audio" else "Untertitel") + " nicht übernommen.")
+        with state_lock:
+            if status["np"] and status["np"]["path"] == np["path"]:
+                status["np"] = {**status["np"], kind: index}
+        return {"kind": kind, "index": index}
+
+
+def api_key(body):
+    key = REMOTE_KEYS.get(body.get("key")) if isinstance(body.get("key"), str) else None
+    if not key:
+        raise ValueError("Diese Taste gibt es nicht.")
+    with command_lock:
+        zidoo_key(key)
+    return {"key": body["key"]}
+
+
+def storm_level(step=None, mute=None):
+    if not STORM_HOST:
+        raise ValueError("Für die StormAudio ist keine Adresse eingerichtet.")
+    with storm_lock:
+        try:
+            volume, muted = storm.level(STORM_HOST, STORM_PORT, step=step, mute=mute, maximum=max_volume())
+        except storm.StormError as e:
+            raise ZidooError(str(e))
+    return {"volume": volume, "muted": muted, "max": max_volume()}
+
+
+def api_volume(body):
+    step, mute = body.get("step"), body.get("mute")
+    if (step is None) == (mute is None) or (step is not None and (type(step) is not int or step not in (-1, 1))) \
+            or (mute is not None and type(mute) is not bool):
+        raise ValueError("Entweder einen Schritt von 1 dB oder die Stummschaltung angeben.")
+    return storm_level(step=step, mute=mute)
 
 
 def _advance(a, stop):
@@ -872,6 +982,7 @@ def engine_step():
     global active
     try:
         np, online = now_playing(), True
+        load_tracks(np)
     except PlaybackChanged:
         with state_lock:
             publish_playing(None, True)
@@ -1355,6 +1466,19 @@ def beq_auto_summary():
             "running": beq_auto_state["running"]}
 
 
+def playing_view():
+    """Unter state_lock: das laufende Medium samt Zeichen und, bei Videos, seinen Spuren."""
+    np = status["np"]
+    if not np:
+        return None
+    view = dict(np)
+    if status["generation"] == generation and status["token"]:
+        view["token"] = status["token"]
+    if np["kind"] == "video" and tracks["path"] == np["path"]:
+        view["tracks"] = {"audio": list(tracks["audio"]), "subtitle": list(tracks["subtitle"])}
+    return view
+
+
 def public_state():
     with state_lock:
         a = active
@@ -1383,7 +1507,7 @@ def public_state():
             "sections": [{"label": l, "kind": k} for l, _, k in SECTIONS],
             "media": {"ok": media_ok, "label": FOLDER_LABEL},
             "haUrl": HA_URL,
-            "playing": status["np"],
+            "playing": playing_view(),
             "seek": seek_window(),
             "preparing": preparing["text"],
             "active": None if not a else {
@@ -1403,6 +1527,9 @@ ROUTES = {
     "/api/seek": api_seek,
     "/api/stop": lambda body: stop_playback(),
     "/api/pause": lambda body: pause_playback(),
+    "/api/track": api_track,
+    "/api/key": api_key,
+    "/api/volume": api_volume,
     "/api/folder": api_folder,
     "/api/settings": api_settings,
     "/api/analyse": api_analyse,
@@ -1469,6 +1596,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_api(public_state)
         if url.path == "/api/demos":
             return self.handle_api(ordered_demos)
+        if url.path == "/api/volume":
+            return self.handle_api(storm_level)
         if url.path == "/api/beq/search":
             return self.handle_api(lambda: api_beq_search(query))
         if url.path == "/api/browse":
